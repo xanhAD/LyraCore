@@ -282,14 +282,22 @@ proc numbered*(lines: seq[string], first, last: int): string =
     result.add $n & ": " & lines[n-1] & "\n"
     if result.len > MaxReply: return capped(result)
 
-proc symbolText*(text, ext, name: string, occurrence = 0): string =
+proc symbolSelection*(text, ext, name: string, occurrence = 0):
+    tuple[body: string, ranges: seq[tuple[first, last: int]]] =
   let lines = text.splitLines
   var matches = 0
   for sym in parseSymbols(lines, ext):
     if sameName(sym.name, name, ext):
       inc matches
       if occurrence != 0 and occurrence != matches: continue
-      result.add "Symbol '" & sym.name & "' found at lines " & $sym.first & "-" & $sym.last & "\n"
-      result.add numbered(lines, sym.first, sym.last)
-      if result.len > MaxReply: return capped(result)
-  if result.len == 0: fail("Symbol '" & name & "' was not found")
+      result.ranges.add (sym.first, sym.last)
+      result.body.add "Symbol '" & sym.name & "' found at lines " & $sym.first & "-" & $sym.last & "\n"
+      result.body.add numbered(lines, sym.first, sym.last)
+      if result.body.len > MaxReply:
+        result.body = capped(result.body)
+        result.ranges.setLen(0)
+        return
+  if result.body.len == 0: fail("Symbol '" & name & "' was not found")
+
+proc symbolText*(text, ext, name: string, occurrence = 0): string =
+  symbolSelection(text,ext,name,occurrence).body

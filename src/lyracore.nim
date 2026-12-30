@@ -1,7 +1,7 @@
 import std/[os, strutils]
 import lyra/engine/[workspace, state]
 import lyra/mcp/[tools, protocol]
-import lyra/app/[integration, terminal, dashboard]
+import lyra/app/[integration, terminal, dashboard, clients]
 
 const Help = "LyraCore " & Version & """  •  local code navigation for MCP
 Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
@@ -23,9 +23,10 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   cache-prune [limit] [days]  Prune the optional persistent index
   clean [--stats|--cache]     Clear project counters or index (default both)
   setup [PROJECT]             Connect Codex and configure this project once
+  setup [PROJECT] --client ID Register with cursor, vscode, claude or claude-code
   on | off                    Add/remove the managed AGENTS.md section
   output [on|off]             Get/set compact mode in lyracore.json
-  client-config               Print an MCP configuration for this root
+  client-config [--client ID] Print JSON for stdio (default mcpServers)
   install | uninstall         Register/remove lyracore in Codex for this user
   --version | --help          Version or usage
 
@@ -35,12 +36,17 @@ Paths must stay inside the workspace. --persist enables a disk symbol index.
 proc main() =
   let args = commandLineParams()
   var root = "."
+  var clientId = ""
   var inputs: seq[string]
   var persist, allowRun, hasRoot: bool
   var i = 0
   while i < args.len:
     let arg = args[i]
     case arg
+    of "--client":
+      inc i
+      if i >= args.len: fail("Missing client name")
+      clientId = args[i].toLowerAscii
     of "--root":
       inc i
       if i >= args.len: fail("Missing --root directory")
@@ -66,6 +72,16 @@ proc main() =
       else: inputs.add arg
     inc i
   let cmd = if inputs.len > 0: inputs[0] else: "mcp"
+  if clientId.len > 0 and cmd notin ["setup","client-config"]: fail("Use --client with setup or client-config")
+  let client = case clientId
+    of "": (if cmd == "setup": codex else: generic)
+    of "cursor": cursor
+    of "vscode": vscode
+    of "claude","claude-desktop": claudeDesktop
+    of "claude-code": claudeCode
+    of "codex": codex
+    of "generic": generic
+    else: fail("Unknown MCP client")
   if cmd == "setup":
     if inputs.len > 2 or (inputs.len == 2 and (hasRoot or inputs[1].startsWith("-"))):
       fail("Usage: lyracore setup [PROJECT]")
@@ -126,7 +142,12 @@ proc main() =
     if inputs.len > 1 and arg(1) notin ["--stats","--cache"]: fail("Expected --stats or --cache")
     if "--stats" notin inputs and cmd == "clean": echo "Index: ",e.prune("index",0)
     if "--cache" notin inputs: echo "Counters: ",e.prune("stats",0)
-  of "setup": echo w.setup()
+  of "setup":
+    if client == codex: echo w.setup()
+    elif client == generic: echo pretty(client.settings(w.root,getAppFilename()))
+    else:
+      discard client.updateConfig(w.root,getAppFilename())
+      echo "MCP configuration: ",client.configFile(w.root)
   of "on","off":
     w.rules(cmd=="on")
     echo "Project rules ", cmd
@@ -135,7 +156,7 @@ proc main() =
       if arg(1) notin ["on","off"]: fail("Use on or off")
       w.setCompact(arg(1)=="on")
     echo "Compact output: ", w.compact
-  of "client-config": echo pretty(w.clientConfig)
+  of "client-config": echo pretty(client.settings(w.root,getAppFilename()))
   of "install","enable","disable","uninstall":
     echo codexRegistration(cmd in ["install","enable"])
   else: fail("Unknown command. See lyracore --help")

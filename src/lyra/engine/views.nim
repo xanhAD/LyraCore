@@ -19,7 +19,12 @@ type
     signature: SecureHash
     baseline: string
     recent: bool
+  Span* = tuple[first, last: int]
+  Coverage = object
+    version: SecureHash
+    spans: seq[Span]
   ViewStore* = object
+    ranges: Table[string, Coverage]
     clock: Deque[string]
     journal: Table[string,Snapshot]
     used: int
@@ -56,3 +61,36 @@ proc observe*(store: var ViewStore, request, view: string): Change =
   store.journal[key] = Snapshot(signature:signature,baseline:keep,recent:true)
   store.clock.addLast key
   store.used += keep.len
+
+proc seenResult*(store: var ViewStore, request, response: string): bool =
+  ## Discovery responses need equality checks only, never a copy of the source.
+  store.observe("result/" & request, $secureHash(response)).status == identical
+
+proc fileVersion*(text: string): SecureHash = secureHash(text)
+
+proc recordRange*(store: var ViewStore, path: string, version: SecureHash, first,last: int): seq[Span] =
+  ## Track only delivered, contiguous source ranges, scoped to this file version.
+  ## Return the parts of the current request already present in the session.
+  if path notin store.ranges and store.ranges.len >= 64: store.ranges.clear()
+  var current = store.ranges.getOrDefault(path)
+  if current.version != version: current = Coverage(version:version)
+  var merged: seq[Span]
+  var lo=first
+  var hi=last
+  var inserted=false
+  for span in current.spans:
+    if span.first <= last and span.last >= first:
+      result.add (max(first,span.first),min(last,span.last))
+    if span.last < lo-1:
+      merged.add span
+    elif span.first > hi+1:
+      if not inserted:
+        merged.add (lo,hi)
+        inserted=true
+      merged.add span
+    else:
+      lo=min(lo,span.first)
+      hi=max(hi,span.last)
+  if not inserted: merged.add (lo,hi)
+  if merged.len > 32: merged = @[(first,last)]
+  store.ranges[path] = Coverage(version:version,spans:merged)

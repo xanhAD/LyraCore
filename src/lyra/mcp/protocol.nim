@@ -4,13 +4,7 @@ import tools
 
 const
   Protocols* = ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
-  Guide* = """Use the LyraCore MCP server first when a task needs code navigation in this project.
-Do this automatically, even when the user does not mention LyraCore.
-Choose the most direct tool for the task. Use project_brief for orientation,
-symbol_context for a named routine, open_definition for its implementation,
-search_text for a literal, or read_view for specific lines. Reuse existing
-context when sufficient. If MCP is unavailable, use the local CLI or normal
-file tools. No tool call is needed for a question that requires no code lookup."""
+  Guide* = """Use LyraCore MCP first for code navigation. Prefer symbol_context for names, open_definition for bodies, search_text for literals and read_view for specific lines. Reuse results. Set force_full=true to recover cached output."""
   Resources = [("stats","Project counters","text/plain"),
                ("guide","Navigation guide","text/markdown"),
                ("config","Workspace settings","application/json")]
@@ -45,6 +39,9 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
     var op: Operation
     try: op = prepare(name,args)
     except ValueError as ex: return rpcError(id,-32602,ex.msg)
+    if not e.syncControls():
+      let content = %*[{"type":"text","text":"LyraCore is paused for this project. Resume in LyraCore Desktop."}]
+      return %*{"jsonrpc":"2.0","id":id,"result":{"content":content,"isError":true}}
     var reply: tuple[text:string, failed:bool]
     try: reply = e.execute(op)
     except CatchableError as ex: reply = (capped(ex.msg,2048),true)

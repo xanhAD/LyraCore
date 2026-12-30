@@ -89,6 +89,7 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
   var count = 0
   let needle = if sensitive: q else: q.toLowerAscii
   for (_,name,ext,text) in scan(e, root,r,references):
+    var firstHit=true
     let lines = text.splitLines
     let code = if references: masked(lines, ext) else: lines
     for i,line in code:
@@ -102,7 +103,9 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
         found = needle in (if sensitive: line else: line.toLowerAscii)
       if found:
         inc count
-        result.add name & ":" & $(i+1) & "  " & capped(lines[i].strip,320) & "\n"
+        let prefix=if firstHit or not e.w.compact: name & ":" else: "  "
+        result.add prefix & $(i+1) & "  " & capped(lines[i].strip,320) & "\n"
+        firstHit=false
         if count >= limit:
           result.add "[result limit reached]"
           return
@@ -126,11 +129,14 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int): string =
       more = true
       continue
     let lines = text.splitLines
+    var firstUse=true
     for i,code in masked(lines,ext):
       if i+1 in declared: continue
       for word in identifiers(code):
         if sameName(word,symbol,ext):
-          uses.add name & ":" & $(i+1) & "  " & capped(lines[i].strip,300)
+          let prefix=if firstUse or not e.w.compact: name & ":" else: "  "
+          uses.add prefix & $(i+1) & "  " & capped(lines[i].strip,300)
+          firstUse=false
           break
       if uses.len >= limit: break
   result = "Definitions\n" & (if defs.len > 0: defs.join("\n") else: "(none)") &
@@ -159,7 +165,7 @@ proc rankModules(files: var seq[Module]) =
     result = cmp((b.pinned,b.proximity,b.incoming),(a.pinned,a.proximity,a.incoming))
     if result == 0: result = cmp(a.name,b.name))
 
-proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[]): string =
+proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], compact = false): string =
   let ceiling = budget*4
   var report: Report
   var files: seq[Module]
@@ -179,7 +185,7 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[]): s
   # Reserve one location per module before spending remaining bytes on details.
   for file in files:
     var head = file.name & "\n"
-    if file.defs.len > 0:
+    if not compact and file.defs.len > 0:
       head.add "  " & $file.defs[0].first & " " & capped(file.defs[0].signature,90) & "\n"
     if head.len > space:
       if blocks.len == 0:
@@ -188,14 +194,28 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[]): s
       break
     blocks.add head
     space -= head.len
-  for level in 1..7:
+  if compact:
+    # Spend the remaining budget on callable names instead of long parameter lists.
+    # Keep filenames visible even for modules with no recognized declarations.
     for i,group in blocks.mpairs:
-      if level >= files[i].defs.len: continue
-      let item = files[i].defs[level]
-      let row = "  " & $item.first & " " & item.signature & "\n"
-      if row.len <= space:
-        group.add row
-        space -= row.len
+      var row=""
+      for item in files[i].defs:
+        if item.kind in ["let","const","val","var","field"]: continue
+        let cell=(if row.len==0: "  " else: " ") & item.name & ":" & $item.first
+        if row.len+cell.len+1 > min(space,if files[i].pinned: 200 else: 72): break
+        row.add cell
+      if row.len>0:
+        group.add row & "\n"
+        space-=row.len+1
+  else:
+    for level in 1..7:
+      for i,group in blocks.mpairs:
+        if level >= files[i].defs.len: continue
+        let item = files[i].defs[level]
+        let row = "  " & $item.first & " " & item.signature & "\n"
+        if row.len <= space:
+          group.add row
+          space -= row.len
   result.add blocks.join("")
   if files.len > blocks.len: result.add "+" & $(files.len - blocks.len) & " more files"
   result = capped(result,ceiling)

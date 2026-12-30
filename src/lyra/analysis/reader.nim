@@ -102,8 +102,23 @@ proc parseSuffix(path: var string, first,last: var int) =
   last = b
   path.setLen(pos)
 
+proc compactPage(lines: seq[string], first,last: int, seen: seq[Span]): string =
+  ## Keep source verbatim. A range header replaces repeated line numbers.
+  var cursor=first
+  for span in seen:
+    if cursor < span.first:
+      result.add "Lines " & $cursor & "-" & $(span.first-1) & "\n"
+      for i in cursor..<span.first: result.add lines[i-1] & "\n"
+    result.add "[CACHED] " & $span.first & "-" & $span.last & "\n"
+    cursor=span.last+1
+  if cursor<=last:
+    result.add "Lines " & $cursor & "-" & $last & " of " & $lines.len & "\n"
+    for i in cursor..last: result.add lines[i-1] & "\n"
+  if seen.len>0: result.add "[force_full to restore]\n"
+  if last<lines.len: result.add "[next: " & $(last+1) & "]"
+
 proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
-    force = false, query = "", symbol = "", occurrence = 0): string =
+    force = false, query = "", symbol = "", occurrence = 0, kind = reading): string =
   var path = file
   var a = startLine
   var b = endLine
@@ -115,11 +130,24 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   if ord(sliced)+ord(symbol.len > 0)+ord(query.len > 0)>1:
     fail("Choose one of range, symbol or query")
   var key = $(%*[resolved, a,b,query,symbol,occurrence])
-  var view: string
+  var view, shorter: string
+  var reused = false
+  var original = text.len
   if query.len > 0: view = lookup(text, query)
   elif symbol.len > 0:
     if text.len > MaxSource: fail("Source exceeds 1 MiB. Select a line range")
-    view = symbolText(text, ext, symbol, occurrence)
+    let selection = symbolSelection(text,ext,symbol,occurrence)
+    view = selection.body
+    # Definitions and line ranges share a snapshot, even across MCP tools.
+    if e.w.compact and selection.ranges.len in 1..16 and view.len < MaxReply:
+      let snapshot = fileVersion(text)
+      var locations = ""
+      reused=true
+      for span in selection.ranges:
+        let covered=e.views.recordRange(resolved,snapshot,span.first,span.last)
+        if covered.len!=1 or covered[0]!=span: reused=false
+        locations.add " " & $span.first & "-" & $span.last
+      if reused: shorter="[CACHED] " & symbol & locations & " (force_full to restore)"
   elif shielded(path) and not (force or sliced):
     view = "[Shielded] " & path.extractFilename & " (" & $text.len &
       " bytes). Use query, a line range or force_full."
@@ -127,13 +155,24 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     if text.len > MaxReply: fail("Response too large. Request a line range or symbol")
     if shielded(path) or text.count('\n') >= e.w.pageSize: key.add "/full"
     view = text
+    if e.w.compact:
+      let last=max(1,text.count('\n')+ord(not text.endsWith('\n')))
+      discard e.views.recordRange(resolved,fileVersion(text),1,last)
   else:
     var lines = text.splitLines
     if lines.len > 1 and lines[^1].len == 0 and text.endsWith('\n'): lines.setLen(lines.len-1)
     if a < 0 or b < 0: fail("Invalid line range")
     a = max(1, a)
     if a > lines.len: fail("start_line exceeds total line count")
-    if b == 0: b = min(lines.len, a + e.w.pageSize - 1)
+    if b == 0:
+      b = min(lines.len, a + e.w.pageSize - 1)
+      if e.w.compact and not force:
+        var size = 0
+        for i in a..b:
+          size += lines[i-1].len+1
+          if size>3200 and i>a:
+            b=i-1
+            break
     b = min(b, lines.len)
     if b < a: fail("Invalid line range")
     if sliced or b < lines.len:
@@ -141,17 +180,32 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
       if b < lines.len: view.add "[next: start_line=" & $(b+1) & ", end_line=" &
           $min(lines.len,b+e.w.pageSize) & "]"
     else: view = text
-  inc e.counts.reads
+    # A requested slice is compared against that slice, never the whole file.
+    if sliced:
+      original=b-a
+      for i in a..b: original+=lines[i-1].len
+    if e.w.compact and view.len < MaxReply:
+      let seen=e.views.recordRange(resolved,fileVersion(text),a,b)
+      if not force and (seen.len>0 or (b-a>=10 and (sliced or b<lines.len))):
+        shorter=compactPage(lines,a,b,seen)
+        reused=seen.len>0
+  if kind==reading: inc e.counts.reads
   view = capped(view)
   let previous = e.views.observe(key,view)
   result = view
-  if not force:
+  if not force and e.w.compact:
     if previous.status == identical:
       inc e.counts.hits
-      const note = "[CACHED] unchanged since last read. Use force_full to refresh."
+      const note = "[CACHED] unchanged, force_full to restore"
       if view.len >= note.len: result = note
       elif view.len >= 8: result = "[CACHED]"
-    elif previous.status == edited and e.w.compact:
-      result = diff(previous.before, view)
-      if result != view: inc e.counts.diffs
-  e.measure(text.len, result, reading)
+    else:
+      if shorter.len > 0 and shorter.len < view.len:
+        result=shorter
+      if previous.status == edited:
+        let patch = diff(previous.before, view)
+        if patch.len < result.len:
+          result=patch
+          inc e.counts.diffs
+      if reused and result==shorter: inc e.counts.hits
+  e.measure(original, result, kind)

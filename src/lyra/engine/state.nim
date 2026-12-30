@@ -11,6 +11,9 @@ type
   Comparison* = object
     input*, output*, saved*, extra*: int64
     percentSaved*: float
+  Controls* = object
+    paused*, privateMode*: bool
+    reload*, reset*: string
   Counts* = object
     reads*, hits*, diffs*, analyzed*, indexHits*, inputBytes*, outputBytes*: int64
     mcpCalls*, mcpErrors*, lastMcpAt*: int64
@@ -22,20 +25,54 @@ type
   Engine* = ref object
     w*: Workspace
     counts*: Counts
+    controls*: Controls
     views*: ViewStore
     index: Table[string, IndexEntry]
     project*, record: string
 
 proc digest(s: string): string = $secureHash(s)
 
+proc readControls*(e: Engine): Controls =
+  let file = e.project / "controls.json"
+  if not fileExists(file): return
+  if symlinkExists(file): fail("Linked controls file")
+  let data = parseJson(readText(file, 4096))
+  if data.kind != JObject: fail("Invalid project controls")
+  result = Controls(paused: data{"paused"}.getBool, privateMode: data{"privateMode"}.getBool,
+    reload: data{"reload"}.getStr, reset: data{"reset"}.getStr)
+
+proc setControls*(e: Engine, value: Controls) =
+  atomicWrite(e.project / "controls.json", $toJson(value))
+
+proc revision*(): string = $getTime().toUnix & "-" & $getTime().nanosecond & "-" & $getCurrentProcessId()
+
 proc newEngine*(w: Workspace): Engine =
   result = Engine(w: w)
   result.project = w.state / digest(w.root)
   let id = $getCurrentProcessId() & "-" & $getTime().toUnix & "-" & $getTime().nanosecond
   result.record = result.project / "stats" / (id & ".json")
+  result.controls = result.readControls()
+
+proc syncControls*(e: Engine): bool =
+  ## Called at the tool boundary. A reload never kills Codex's stdio process.
+  let next = e.readControls()
+  if next.reload != e.controls.reload or next.privateMode != e.controls.privateMode:
+    let workspace = newWorkspace(e.w.root, e.w.allowRun, e.w.persist, e.w.state)
+    e.w = workspace
+    e.views = ViewStore()
+    e.index.clear()
+  if next.reset != e.controls.reset or next.privateMode != e.controls.privateMode:
+    e.counts = Counts()
+    e.record = e.project / "stats" / (revision() & ".json")
+  e.controls = next
+  not next.paused
 
 proc saveStats*(e: Engine) =
-  try: atomicWrite(e.record, $toJson(e.counts))
+  if e.controls.privateMode: return
+  try:
+    let latest = e.readControls()
+    if latest.privateMode or latest.reset != e.controls.reset: return
+    atomicWrite(e.record, $toJson(e.counts))
   except CatchableError: discard # a read-only environment must still work
 
 proc noteMcpCall*(e: Engine, name: string, failed: bool) =
@@ -142,7 +179,7 @@ proc indexFile*(e: Engine, path, text: string): seq[Symbol] =
     return e.index[path].items
   let disk = e.project / "index" / (digest(path) & ".json")
   var hit = false
-  if e.w.persist and fileExists(disk) and not symlinkExists(disk):
+  if e.w.persist and not e.controls.privateMode and fileExists(disk) and not symlinkExists(disk):
     try:
       let saved = jsonTo(parseJson(readText(disk, MaxSource)), IndexEntry)
       if saved.key == key:
@@ -155,7 +192,7 @@ proc indexFile*(e: Engine, path, text: string): seq[Symbol] =
     inc e.counts.analyzed
   if e.index.len >= e.w.maxFiles: e.index.clear()
   e.index[path] = IndexEntry(key: key, items: result)
-  if e.w.persist and not hit:
+  if e.w.persist and not e.controls.privateMode and not hit:
     try:
       let data = $toJson(e.index[path])
       if data.len <= MaxSource: atomicWrite(disk, data)

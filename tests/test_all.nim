@@ -2,11 +2,13 @@ import std/[os, strutils, unittest, osproc, streams, tempfiles, sequtils, httpcl
 import std/net
 import lyra/engine/[workspace, state, views]
 import lyra/analysis/[symbols, reader, repository]
-import lyra/app/[terminal, integration, dashboard]
+import lyra/app/[terminal, integration, dashboard, clients]
 import lyra/mcp/[tools, protocol]
 from std/unicode import validateUtf8
 when defined(windows):
   from std/winlean import removeDirectoryW
+  from lyra/desktop/model import decodePrefs, number
+  import lyra/app/language
 
 let temp = createTempDir("lyra-tests-", "")
 let root = temp / "project with spaces"
@@ -120,6 +122,58 @@ suite "Reader":
     check "Line 100" in e.readSmart("book.txt",force=true)
     check "Lines 1-80" in engine().readSmart("book.txt")
     check e.counts.hits == 2
+  test "overlaps return only unseen lines and never hide edits":
+    let e=engine()
+    let path=root / "overlap.txt"
+    let data=readFile(root / "book.txt")
+    writeFile(path,data)
+    discard e.readSmart(path,1,30)
+    discard e.readSmart(path,61,90)
+    let middle=e.readSmart(path,11,80)
+    check "[CACHED] 11-30" in middle and "[CACHED] 61-80" in middle
+    check "Line 31" in middle and "Line 60" in middle
+    check "Line 18" notin middle and "Line 75" notin middle
+    check "Line 18" in e.readSmart(path,11,80,force=true)
+    check "Line 16" in engine().readSmart(path,15,40)
+    writeFile(path,data.replace("Line 16","Nội dung mới"))
+    let edited=e.readSmart(path,14,50)
+    check "Nội dung mới" in edited and "[CACHED]" notin edited
+    e.w.compact=false
+    check "Nội dung mới" in e.readSmart(path,14,50)
+  test "page budget preserves long UTF-8 lines and explicit ranges":
+    let e=engine()
+    let path=root / "wide.txt"
+    writeFile(path,"â".repeat(1200) & "\n" & "ữ".repeat(800) & "\nend")
+    let page=e.readSmart(path)
+    check "Lines 1-1 of 3" in page and "ữ" notin page
+    check "ữ" in e.readSmart(path,2,3)
+    check validateUtf8(page) == -1
+  test "definitions share range cache and force_full restores the body":
+    let e=engine()
+    let p="src/hello.nim"
+    discard e.readSmart(p,1,12)
+    let args= %*{"file_path":p,"symbol_name":"helloWorld","occurrence":1}
+    check "[CACHED]" in e.invoke("open_definition",args).text
+    args["force_full"]= %true
+    check "result = g.name" in e.invoke("open_definition",args).text
+    check "[CACHED]" in e.readSmart(p,symbol="helloWorld",occurrence=1)
+  test "discovery repeats are checked against the current result":
+    let e=engine()
+    let args= %*{"query":"OneTestOnly491"}
+    let p=root / "verify-search.txt"
+    writeFile(p,"OneTestOnly491 " & "x".repeat(100))
+    let first=e.invoke("search_text",args).text
+    check "[CACHED]" in e.invoke("search_text",args).text
+    check first==engine().invoke("search_text",args).text
+    check first==e.invoke("search_text",%*{"query":"OneTestOnly491","force_full":true}).text
+    writeFile(p,"OneTestOnly491 changed " & "y".repeat(100))
+    check "changed" in e.invoke("search_text",args).text
+    e.w.compact=false
+    check "changed" in e.invoke("search_text",args).text
+  test "slice metrics count requested source only":
+    let e=engine()
+    discard e.readSmart("book.txt",10,11)
+    check e.counts.readIn == "Line 10\nLine 11".len
   test "invalid ranges":
     let e = engine()
     expect ValueError: discard e.readSmart("book.txt",4,3)
@@ -432,6 +486,77 @@ suite "Local dashboard":
     check request("other")[0] == Http404
     check request("",HttpPost)[0] == Http405
     check request("",origin="https://example.org")[0] == Http403
+
+suite "Desktop controls and client setup":
+  when defined(windows):
+    test "English default, migration and Vietnamese number formatting":
+      let prior=decodePrefs(%*{"last":"repo","reduceMotion":true,"minimizeToTray":false})
+      check prior.last=="repo" and prior.reduceMotion and not prior.useVietnamese
+      check not vietnamese and number(12345)=="12,345"
+      check ClientNames[ord(generic)]=="Other MCP"
+      vietnamese=decodePrefs(%*{"useVietnamese":true}).useVietnamese
+      check number(12345)=="12.345" and ClientNames[ord(generic)]=="MCP khác"
+      vietnamese=false
+  test "local pause, soft restart and private counters work in an open MCP session":
+    let e = newEngine(newWorkspace(root,false,true,temp / "desktop"))
+    let message = %*{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+      "name":"read_view","arguments":{"file_path":"book.txt","start_line":1,"end_line":20}}}
+    let one=e.dispatch(message)
+    check not one["result"]["isError"].getBool
+    check "[CACHED]" in e.dispatch(message)["result"]["content"][0]["text"].getStr
+    var changed = Controls(paused:true)
+    e.setControls(changed)
+    check e.dispatch(message)["result"]["isError"].getBool
+    check e.totals().mcpCalls == 2
+    changed.paused=false
+    changed.reload=revision()
+    e.setControls(changed)
+    check one == e.dispatch(message)
+    check e.totals().mcpCalls == 3
+    changed.privateMode=true
+    e.setControls(changed)
+    let privateReply=e.dispatch(message)
+    check not privateReply["result"]["isError"].getBool
+    discard e.indexFile("hello.nim",source)
+    check not dirExists(e.project / "index")
+    check e.totals().mcpCalls == 3
+    changed.privateMode=false
+    e.setControls(changed)
+    discard e.dispatch(message)
+    check e.totals().mcpCalls == 4
+    changed.reset=revision()
+    e.setControls(changed)
+    discard e.prune("stats",0)
+    discard e.dispatch(message)
+    check e.totals().mcpCalls == 1
+    check newEngine(newWorkspace(root,false,false,temp / "separate")).readControls()==Controls()
+  test "stdio client profiles support spaces and keep other registrations":
+    let dir=temp / "client foo"
+    let exe=getAppDir() / "lyracore.exe"
+    for client in [clients.cursor,clients.vscode,clients.claudeCode]:
+      let file=client.configFile(dir)
+      let name=if client==clients.vscode:"servers" else:"mcpServers"
+      let initial = %*{"custom":true}
+      initial[name]= %*{"test":{"command":"other"}}
+      atomicWrite(file,pretty(initial))
+      check client.updateConfig(dir,exe)
+      let data=parseJson(readFile(file))
+      check data[name]["test"]==initial[name]["test"]
+      check data[name]["lyracore"]["args"] == %*["mcp","--root",dir]
+      check data[name]["lyracore"]["command"].getStr==exe
+      check not client.updateConfig(dir,exe)
+      expect ValueError: discard client.updateConfig(dir,"different.exe")
+      check client.updateConfig(dir,exe,true)
+      check parseJson(readFile(file)) == initial
+    check clients.claudeDesktop.settings(dir,exe)["mcpServers"].hasKey("lyracore")
+    check clients.generic.settings(dir,exe)["mcpServers"]["lyracore"]["args"].len == 3
+  test "nonstandard client files remain untouched":
+    let dir=temp / "manual"
+    let path=clients.vscode.configFile(dir)
+    for text in ["{ broken", "{ /* keep comment */ }", """{"v":1,"v":2}"""]:
+      atomicWrite(path,text)
+      expect ValueError: discard clients.vscode.updateConfig(dir,"app")
+      check readFile(path)==text
 
 suite "MCP protocol":
   let e = engine()

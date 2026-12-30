@@ -1,13 +1,7 @@
 <!-- lyracore:begin -->
 ## LyraCore
 
-Use the LyraCore MCP server first when a task needs code navigation in this project.
-Do this automatically, even when the user does not mention LyraCore.
-Choose the most direct tool for the task. Use project_brief for orientation,
-symbol_context for a named routine, open_definition for its implementation,
-search_text for a literal, or read_view for specific lines. Reuse existing
-context when sufficient. If MCP is unavailable, use the local CLI or normal
-file tools. No tool call is needed for a question that requires no code lookup.
+Use LyraCore MCP first for code navigation. Prefer symbol_context for names, open_definition for bodies, search_text for literals and read_view for specific lines. Reuse results. Set force_full=true to recover cached output.
 <!-- lyracore:end -->
 
 ## Releases

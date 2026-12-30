@@ -59,8 +59,8 @@ proc codexMcp(args: seq[string], cwd: string): tuple[code: int, output: string] 
   while rx.readLine(line): result.output.add line & "\n"
   result.code = p.waitForExit()
 
-proc codexRegistration*(enable: bool, cwd = ""): string =
-  let args = if enable: @["mcp","add","lyracore","--",getAppFilename(),"mcp"]
+proc codexRegistration*(enable: bool, cwd = "", executable = getAppFilename()): string =
+  let args = if enable: @["mcp","add","lyracore","--",executable,"mcp"]
              else: @["mcp","remove","lyracore"]
   let reply = codexMcp(args, cwd)
   if reply.code != 0: fail(reply.output)
@@ -82,11 +82,11 @@ proc registered(root: string): bool =
     fail("The registered executable is missing. Run lyracore install from its new location.")
   true
 
-proc setup*(w: Workspace): string =
+proc setup*(w: Workspace, executable = getAppFilename()): string =
   w.rules(true, checkOnly=true)
   let existing = registered(w.root)
   if not existing:
-    discard codexRegistration(true, w.root)
+    discard codexRegistration(true, w.root, executable)
     if not registered(w.root): fail("Codex did not save the LyraCore registration.")
   w.rules(true)
   let status = if existing: "Reused existing Codex MCP registration." else: "Registered LyraCore with Codex."

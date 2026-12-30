@@ -1,6 +1,6 @@
 ## The CLI and MCP transports dispatch the same validated operation.
 import std/[os, strutils, sequtils]
-import ../engine/[workspace, state]
+import ../engine/[workspace, state, views]
 import ../analysis/[symbols, reader, repository]
 import ../app/terminal
 import catalog
@@ -16,17 +16,19 @@ proc execute*(e: Engine, op: Operation): Outcome =
   let query = a{"query"}.getStr
   let limit = a{"max_results"}.getInt(25)
   let nth = a{"occurrence"}.getInt
+  var sourceBytes = -1
   case op.action
   of Action.readView:
     result.text = e.readSmart(file, a{"start_line"}.getInt, a{"end_line"}.getInt,
       a{"force_full"}.getBool, query, a{"symbol"}.getStr, nth)
-  of Action.outlineFile, Action.openDefinition:
+  of Action.openDefinition:
+    result.text=e.readSmart(file,force=a{"force_full"}.getBool,symbol=sym,occurrence=nth,kind=extraction)
+  of Action.outlineFile:
     let path = e.w.resolve(file)
     let text = readText(path, MaxSource)
     let ext = path.splitFile.ext.toLowerAscii
-    result.text = if op.action == Action.openDefinition: symbolText(text,ext,sym,nth)
-                  else: outline(text,ext)
-    e.measure(text.len, capped(result.text), extraction)
+    result.text = outline(text,ext)
+    sourceBytes = text.len
   of Action.locateName:
     result.text = e.findSymbol(query,root,a{"exact"}.getBool,a{"max_results"}.getInt(15))
   of Action.traceName: result.text = e.search(sym,root,limit)
@@ -37,7 +39,7 @@ proc execute*(e: Engine, op: Operation): Outcome =
     result.text = e.directoryTree(root,a{"max_depth"}.getInt(4))
   of Action.projectBrief:
     result.text = e.repoMap(root,a{"max_tokens"}.getInt(e.w.budget),
-      a{"focus_files"}.getElems.mapIt(it.getStr))
+      a{"focus_files"}.getElems.mapIt(it.getStr), compact=e.w.compact and not a{"force_full"}.getBool)
   of Action.condenseLog:
     result.text = e.filterOutput(a{"raw_output"}.getStr,a{"output_type"}.getStr("auto"))
   of Action.runTask:
@@ -46,6 +48,17 @@ proc execute*(e: Engine, op: Operation): Outcome =
     result = (run.output,run.code != 0)
   of Action.sessionMetrics: result.text = e.counts.stats
   result.text = capped(result.text)
+  if e.w.compact and op.action in CachedTools - {Action.openDefinition}:
+    # Recompute first so edits, file removals and changes to ignored paths are visible.
+    let args = a.copy()
+    if "force_full" in args: args.delete("force_full")
+    let repeated=e.views.seenResult($op.action & $args,result.text)
+    const cached="[CACHED] unchanged, force_full to restore"
+    if repeated and not a{"force_full"}.getBool and result.text.len>cached.len:
+      if sourceBytes<0: sourceBytes=result.text.len
+      result.text=cached
+      inc e.counts.hits
+  if sourceBytes>=0: e.measure(sourceBytes,result.text,extraction)
 
 proc invoke*(e: Engine, name: string, args: JsonNode): Outcome =
   defer: e.saveStats()

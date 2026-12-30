@@ -21,56 +21,63 @@ type
     args*: JsonNode
   Registry = array[Action,JsonNode]
 
+const CachedTools* = {Action.outlineFile, Action.openDefinition, Action.locateName,
+  Action.traceName, Action.projectBrief, Action.listPaths, Action.searchText, Action.symbolContext}
+
 proc str(desc: string, maxLen = 4096): JsonNode =
-  %*{"type":"string","minLength":1,"maxLength":maxLen,"description":desc}
+  result = %*{"type":"string","minLength":1,"maxLength":maxLen}
+  if desc.len>0: result["description"] = %desc
 proc flag(desc: string): JsonNode =
-  %*{"description":desc,"type":"boolean","default":false}
+  %*{"description":desc,"type":"boolean"}
 proc num(lo,hi: int,desc: string): JsonNode =
-  %*{"type":"integer","minimum":lo,"maximum":hi,"description":desc}
+  result = %*{"type":"integer","minimum":lo,"maximum":hi}
+  if desc.len>0: result["description"] = %desc
 
 proc descriptors(): Registry =
-  let file = str("UTF-8 file path relative to the workspace or inside it")
-  let root = str("Subdirectory to scan. Defaults to the workspace root")
-  let symbol = str("Declaration name",160)
-  let limit = num(1,200,"Maximum number of matches")
-  let idx = num(1,5000,"Overload number starting at 1. Omit for all")
-  let line = num(1,MaxRead+1,"Inclusive line number, starting at 1")
+  let file = str("")
+  let root = str("")
+  let symbol = str("",160)
+  let limit = num(1,200,"")
+  let idx = num(1,5000,"1-based overload")
+  let line = num(1,MaxRead+1,"")
   template register(tool: Action, desc: string, properties, required: untyped) =
     result[tool] = %*{"name": $tool,"description":desc,
       "inputSchema":{"type":"object","properties":properties,"required":required,
         "additionalProperties":false},
       "annotations":{"readOnlyHint":tool != Action.runTask,
                      "openWorldHint":tool == Action.runTask}}
-  register(Action.readView,"Read a file, page, symbol or lockfile entry. Returns changes on repeated reads.",
-    {"file_path":file, "force_full":flag("Bypass cache and automatic paging"),
+    if tool in CachedTools:
+      result[tool]["inputSchema"]["properties"]["force_full"] = %*{"type":"boolean"}
+  register(Action.readView,"Read a symbol, query or 1-based line range. Skips unchanged lines.",
+    {"file_path":file, "force_full":flag("Bypass cache and paging"),
      "query":str("Literal text or dependency",256), "symbol":symbol,
      "occurrence":idx,"start_line":line,"end_line":line}, ["file_path"])
-  register(Action.outlineFile,"List declarations and line ranges without function bodies.",
+  register(Action.outlineFile,"Signatures and line ranges.",
     {"file_path":file}, ["file_path"])
-  register(Action.openDefinition,"Read a declaration and its implementation with line numbers.",
+  register(Action.openDefinition,"Read one implementation.",
     {"file_path":file, "symbol_name":symbol, "occurrence":idx}, ["file_path","symbol_name"])
-  register(Action.locateName,"Find declarations by name, with typo suggestions when needed.",
+  register(Action.locateName,"Find definitions by name.",
     {"query":symbol,"root_path":root,"exact":flag("Only exact identifiers"),"max_results":limit},["query"])
-  register(Action.traceName,"Find identifier occurrences including declarations. Ignores comments and literals.",
+  register(Action.traceName,"Code references including declarations.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit},["symbol_name"])
   register(Action.runTask,"Execute a trusted shell command. Requires explicit --allow-run at startup.",
     {"command":str("Shell command",32768),"cwd":root,"timeout":num(1,600,"Seconds, default 60"),
     "background":flag("Detach and discard output")},["command"])
-  register(Action.condenseLog,"Remove ANSI sequences, repetitive lines and build noise. Preserve failures.",
+  register(Action.condenseLog,"Trim build logs and keep failures.",
     {"raw_output":{"type":"string","maxLength":2097152},
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
     ["raw_output"])
-  register(Action.projectBrief,"Rank files by identifier references under a token estimate.",
-    {"root_path":root,"max_tokens":num(32,50000,"Budget using an estimate of 4 bytes per token"),
-    "focus_files":{"description":"Paths to put first, followed by adjacent modules",
+  register(Action.projectBrief,"Ranked files and symbols.",
+    {"root_path":root,"max_tokens":num(32,50000,"4 bytes/token"),
+    "focus_files":{"description":"Prioritize these paths",
       "maxItems":100,"type":"array","items":file}},[])
-  register(Action.listPaths,"List non-binary project files, respecting ignore rules.",
+  register(Action.listPaths,"Project file tree.",
     {"root_path":root,"max_depth":num(0,32,"Subdirectory depth, default 4")},[])
-  register(Action.sessionMetrics,"Session cache, index and byte counters.",{},[])
-  register(Action.searchText,"Search for literal text, including comments, docs and configuration.",
+  register(Action.sessionMetrics,"Session statistics.",{},[])
+  register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
-  register(Action.symbolContext,"Get definitions and candidate references in one request.",
+  register(Action.symbolContext,"Find definitions and uses together.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit},["symbol_name"])
 
 let registry = descriptors()

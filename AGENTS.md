@@ -1,10 +1,13 @@
 <!-- lyracore:begin -->
 ## LyraCore
 
-Prefer the LyraCore MCP server for code navigation in this workspace.
-For an unfamiliar project, use project_brief. For a named routine, use symbol_context
-to see its declaration and callers, then open_definition for the implementation.
-Use read_view for specific lines. If LyraCore is unavailable, use the local CLI.
+Use the LyraCore MCP server first when a task needs code navigation in this project.
+Do this automatically, even when the user does not mention LyraCore.
+Choose the most direct tool for the task. Use project_brief for orientation,
+symbol_context for a named routine, open_definition for its implementation,
+search_text for a literal, or read_view for specific lines. Reuse existing
+context when sufficient. If MCP is unavailable, use the local CLI or normal
+file tools. No tool call is needed for a question that requires no code lookup.
 <!-- lyracore:end -->
 
 ## Releases

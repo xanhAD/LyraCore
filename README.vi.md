@@ -4,23 +4,24 @@ Máy chủ MCP và CLI viết bằng Nim để đọc mã theo ngữ cảnh. B�
 
 [Tải bản Windows x64](https://github.com/xanhAD/LyraCore/releases/download/v0.1.0/LyraCore-0.1.0-windows-x64.zip) · [Mã nguồn Nim](src/) · [Tải ZIP mã nguồn](https://github.com/xanhAD/LyraCore/releases/download/v0.1.0/LyraCore-0.1.0-source.zip) · [English](README.md)
 
-## Dùng với Codex
+## Tích hợp một lần với Codex
 
-1. Giải nén tệp ZIP Windows vào thư mục cố định. Mở PowerShell tại đó. Thay `D:\Projects\MyApp` bằng thư mục dự án bạn mở trong Codex.
-2. Đăng ký MCP một lần bằng `install`. Lệnh `on` là tùy chọn để thêm hướng dẫn ưu tiên LyraCore vào `AGENTS.md` trong dự án.
-3. Dùng `web` nếu muốn theo dõi. Để cửa sổ này mở trong khi xem số liệu.
+**Lần đầu** tải [bản Windows x64](https://github.com/xanhAD/LyraCore/releases/download/v0.1.0/LyraCore-0.1.0-windows-x64.zip) và giải nén vào một thư mục cố định, ví dụ `C:\Tools\LyraCore`. Máy cần chạy được lệnh `codex` trong PowerShell. Tại thư mục vừa giải nén, chạy một lệnh sau, thay đường dẫn bằng thư mục dự án của bạn.
 
 ```powershell
-.\lyracore.exe install
-.\lyracore.exe --root 'D:\Projects\MyApp' on
-.\lyracore.exe --root 'D:\Projects\MyApp' web
+.\lyracore.exe setup "D:\DuAn\WebShop"
 ```
 
-**Mở cuộc trò chuyện Codex mới trong đúng dự án** và thử gửi yêu cầu sau.
+**Mở cuộc trò chuyện mới trong dự án đó** và giao việc bình thường, chẳng hạn “Tìm chỗ xử lý đăng nhập rồi giải thích luồng kiểm tra mật khẩu”. Hướng dẫn trong `AGENTS.md` yêu cầu Codex ưu tiên LyraCore khi cần đọc hoặc tìm mã. Bạn có thể bỏ qua tên công cụ trong câu hỏi. Khi đã có đủ ngữ cảnh, Codex có thể trả lời ngay.
 
-> Dùng MCP LyraCore gọi project_brief, chọn một tệp mã nguồn rồi dùng read_view đọc 20 dòng đầu và giải thích tệp đó làm gì.
+- **Cùng dự án** — các phiên sau dùng lại hướng dẫn đã lưu. Không cần cài lại hay mở web để dùng MCP.
+- **Dự án khác** — chạy `setup` một lần với đường dẫn mới. Nếu `lyracore` đã có trên PATH, chỉ cần chạy `lyracore setup` từ thư mục gốc của dự án.
+- **Cách hoạt động** — lần đầu LyraCore đăng ký MCP bằng Codex CLI nếu chưa có. Lần sau LyraCore dùng lại đăng ký đó. Chương trình chỉ tạo hoặc cập nhật phần nằm giữa hai dấu mốc LyraCore trong `AGENTS.md`. Giữ nguyên vị trí tệp chạy sau khi cài.
+- **Gỡ khỏi một dự án** — chạy `.\lyracore.exe --root "D:\DuAn\WebShop" off`. Lệnh `uninstall` gỡ đăng ký chung trên tài khoản Codex.
 
-Mở [bảng thống kê](http://127.0.0.1:4242/). Nếu cả hai lệnh được gọi, **Lượt gọi MCP** sẽ tăng ít nhất 2 và mục **Lần gọi gần nhất** sẽ hiển thị công cụ vừa dùng. Chỉ mở web hoặc trò chuyện bình thường chưa chắc làm bộ đếm tăng. Codex tự chọn công cụ theo yêu cầu. Bạn có thể yêu cầu rõ tên công cụ như trong ví dụ.
+### Kiểm tra khi cần
+
+Từ thư mục giải nén, chạy `.\lyracore.exe --root "D:\DuAn\WebShop" web` rồi mở [bảng thống kê](http://127.0.0.1:4242/). Khi Codex tra mã qua MCP, **Lượt gọi MCP** sẽ tăng và **Lần gọi gần nhất** sẽ hiển thị tên công cụ. Nếu số liệu đứng yên, kiểm tra `codex mcp get lyracore` và xem web có cùng thư mục dự án với Codex hay không.
 
 ### Dùng trực tiếp từ thư mục mã nguồn
 
@@ -44,7 +45,7 @@ Chạy `lyracore web` trong thư mục dự án rồi mở [127.0.0.1:4242](http
 
 ## Kết nối MCP
 
-Nếu muốn cấu hình thủ công theo dự án thay cho `install`, đặt cấu hình trong `.codex/config.toml` của dự án tin cậy và thay đường dẫn bên dưới. Giữ bản máy chủ tách khỏi thư mục biên dịch thường xuyên nếu Windows khóa tệp đang chạy.
+Nếu muốn cấu hình thủ công theo dự án thay cho `setup`, đặt cấu hình trong `.codex/config.toml` của dự án tin cậy và thay đường dẫn bên dưới. Giữ bản máy chủ tách khỏi thư mục biên dịch thường xuyên nếu Windows khóa tệp đang chạy.
 
 ```toml
 [mcp_servers.lyracore]
@@ -57,7 +58,7 @@ Dùng `codex mcp get lyracore` để kiểm tra cấu hình. Mở phiên Codex m
 
 - `lyracore install` gọi Codex CLI để đăng ký cho toàn bộ tài khoản trên máy, dùng thư mục làm việc của tiến trình. `uninstall` chỉ gỡ mục toàn cục có tên `lyracore`. Cấu hình riêng của dự án được quản lý độc lập.
 - `lyracore client-config` xuất JSON với đường dẫn chương trình và thư mục gốc hiện tại cho các ứng dụng dùng `mcpServers`.
-- `lyracore on` thêm một phần được đánh dấu vào `AGENTS.md`. `off` gỡ phần đó. Đây là tùy chọn, độc lập với kết nối MCP.
+- `lyracore on` chỉ cập nhật hướng dẫn trong `AGENTS.md`. `off` gỡ phần đó. Dùng `setup` để thực hiện cả phần đăng ký và hướng dẫn.
 - Thêm `--persist` nếu muốn giữ chỉ mục khai báo giữa các phiên. Chỉ bật `--allow-run` với máy khách đáng tin cậy. Quyền này cho phép chạy lệnh shell với quyền của tài khoản hiện tại, kể cả truy cập bên ngoài thư mục dự án. Bộ lọc đường dẫn áp dụng cho công cụ đọc và thư mục khởi chạy, không cô lập tiến trình con.
 
 Máy chủ dùng JSON-RPC 2.0, một thông điệp UTF-8 mỗi dòng. Hỗ trợ các phiên bản MCP 2024-11-05, 2025-03-26, 2025-06-18 và 2025-11-25. Các tài nguyên `lyracore://stats`, `lyracore://guide`, `lyracore://config` dùng địa chỉ riêng của LyraCore. Prompt `plan_change` nhận `task_description`.

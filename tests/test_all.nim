@@ -270,6 +270,45 @@ suite "Terminal and settings":
     check e.totals().reads > 0
     check e.prune("stats",0) > 0
 
+suite "One-time project setup":
+  test "refresh the managed block once and preserve local instructions and BOM":
+    let folder = temp / "managed rules"
+    createDir(folder)
+    let w = newWorkspace(folder)
+    let path = folder / "AGENTS.md"
+    let userText = "\xEF\xBB\xBF# Custom rules\r\nKeep me.\r\n"
+    writeFile(path, userText)
+    w.rules(true, checkOnly=true)
+    check readFile(path) == userText
+    w.rules(true)
+    let first = readFile(path)
+    check first.startsWith(userText)
+    check Guide.replace("\n","\r\n") in first
+    w.rules(true)
+    check readFile(path) == first
+    w.rules(false)
+    check readFile(path) == userText
+    writeFile(path, userText & "<!-- lyracore:begin -->\nOld text\n<!-- lyracore:end -->\nMore rules")
+    w.rules(true)
+    let revised = readFile(path)
+    check "Old text" notin revised
+    check revised.count("lyracore:begin") == 1
+    check revised.endsWith("\nMore rules")
+    check revised.startsWith(userText)
+  test "invalid markers stop setup before Codex can be changed":
+    let folder = temp / "conflict"
+    createDir(folder)
+    let path = folder / "AGENTS.md"
+    writeFile(path,"<!-- lyracore:begin -->\nUser text")
+    expect ValueError: discard newWorkspace(folder).setup()
+    check readFile(path) == "<!-- lyracore:begin -->\nUser text"
+  test "ambiguous setup directories are rejected before registration":
+    let exe = getAppDir() / addFileExt("lyracore", ExeExt)
+    let p = startProcess(exe,args = ["setup",root,"--root",root],options={poDaemon,poStdErrToStdOut})
+    defer: p.close()
+    check "Usage: lyracore setup" in p.outputStream.readAll()
+    check p.waitForExit(4000) != 0
+
 suite "Token estimates":
   test "estimate UTF-8 bytes including empty data, rounding and large totals":
     check estimate("😊") == 1

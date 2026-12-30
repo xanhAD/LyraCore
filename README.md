@@ -6,25 +6,20 @@ A local MCP server and command-line toolkit written in Nim. Explore dependencies
 
 **[Download LyraCore 0.1.0 for Windows x64](https://github.com/xanhAD/LyraCore/releases/download/v0.1.0/LyraCore-0.1.0-windows-x64.zip)** · [Release notes](https://github.com/xanhAD/LyraCore/releases/tag/v0.1.0) · [SHA-256](SHA256SUMS)
 
-## Quick start
+## One-time setup for Codex
 
-Extract the Windows archive to a stable folder. Open PowerShell there. Replace `D:\Projects\MyApp` with the root folder you open in Codex.
+Extract the Windows archive to a permanent location. Make sure `codex` is available in PowerShell. From the extracted folder, run this command with the path to the project you open in Codex.
 
 ```powershell
-.\lyracore.exe --version
-.\lyracore.exe install
-.\lyracore.exe --root 'D:\Projects\MyApp' web
+.\lyracore.exe setup "D:\Projects\MyApp"
 ```
 
-Open a **new Codex chat in the same project folder**. Ask it to use a specific tool.
+**Open a new chat in that project** and ask a normal question, such as “Where does this app validate a login?” Codex reads the project's `AGENTS.md` and can select LyraCore for code navigation automatically. There is no need to name tools or keep the dashboard open. A question that can be answered from existing context may need no tool call.
 
-> Use LyraCore MCP to call project_brief. Choose a source file from the result and read its first 20 lines with read_view. Tell me what it does.
-
-Watch **Lượt gọi MCP** at [127.0.0.1:4242](http://127.0.0.1:4242/). It should increase with each call. The web page is a monitor. Starting it does not route your prompts through LyraCore. If you see no change, check `codex mcp get lyracore`, the workspace root and the latest tool name.
-
-- `install` registers the executable with the Codex CLI once per user. Keep the executable at its registered path. Use `.\lyracore.exe uninstall` to remove the registration.
-- Optionally run `.\lyracore.exe --root 'D:\Projects\MyApp' on` to add a LyraCore preference to the project's `AGENTS.md`. Use `off` to remove the managed section. Codex still decides which tools to call.
-- For other MCP clients, `.\lyracore.exe --root 'D:\Projects\MyApp' client-config` prints a configuration snippet. For direct CLI navigation try `.\lyracore.exe --root 'D:\Projects\MyApp' map 700`.
+- Run `setup` once per project. With LyraCore on your PATH, run `lyracore setup` in the project root. Keep the executable in place after setup.
+- The first run registers the MCP server through the Codex CLI if it is absent. Later runs reuse it and update only the managed LyraCore section of the project's `AGENTS.md`.
+- To remove that section, run `.\lyracore.exe --root "D:\Projects\MyApp" off`. Use `uninstall` to remove the user-wide Codex registration. The individual `install` and `on` commands remain available.
+- For other MCP clients, `.\lyracore.exe --root "D:\Projects\MyApp" client-config` prints a configuration snippet. For direct CLI navigation try `.\lyracore.exe --root "D:\Projects\MyApp" map 700`.
 
 ## Working with LyraCore
 

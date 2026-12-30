@@ -60,7 +60,7 @@ proc atomicWrite*(path, data: string) =
   finally:
     if fileExists(tmp): removeFile(tmp)
 
-proc readText*(path: string, ceiling = MaxRead): string =
+proc readText*(path: string, ceiling = MaxRead, keepBom = false): string =
   let f = open(path, fmRead)
   defer: f.close()
   let n = f.getFileSize()
@@ -70,7 +70,7 @@ proc readText*(path: string, ceiling = MaxRead): string =
     fail("File changed while reading, retry")
   if '\0' in result or validateUtf8(result) != -1: fail("Expected UTF-8 text")
   if result.count('\n') + result.count('\r') > 400000: fail("Too many lines")
-  result.removePrefix("\xEF\xBB\xBF")
+  if not keepBom: result.removePrefix("\xEF\xBB\xBF")
 
 proc safeName(name: string): bool =
   let n = name.toLowerAscii

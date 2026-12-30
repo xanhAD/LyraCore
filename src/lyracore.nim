@@ -22,6 +22,7 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   ui [port]                   Same dashboard with a free port by default
   cache-prune [limit] [days]  Prune the optional persistent index
   clean [--stats|--cache]     Clear project counters or index (default both)
+  setup [PROJECT]             Connect Codex and configure this project once
   on | off                    Add/remove the managed AGENTS.md section
   output [on|off]             Get/set compact mode in lyracore.json
   client-config               Print an MCP configuration for this root
@@ -35,7 +36,7 @@ proc main() =
   let args = commandLineParams()
   var root = "."
   var inputs: seq[string]
-  var persist, allowRun: bool
+  var persist, allowRun, hasRoot: bool
   var i = 0
   while i < args.len:
     let arg = args[i]
@@ -44,6 +45,7 @@ proc main() =
       inc i
       if i >= args.len: fail("Missing --root directory")
       root = args[i]
+      hasRoot = true
     of "--persist": persist = true
     of "--allow-run": allowRun = true
     of "--help","-h","help":
@@ -58,10 +60,17 @@ proc main() =
         break
       inputs.add arg
     else:
-      if arg.startsWith("--root="): root = arg[7..^1]
+      if arg.startsWith("--root="):
+        root = arg[7..^1]
+        hasRoot = true
       else: inputs.add arg
     inc i
   let cmd = if inputs.len > 0: inputs[0] else: "mcp"
+  if cmd == "setup":
+    if inputs.len > 2 or (inputs.len == 2 and (hasRoot or inputs[1].startsWith("-"))):
+      fail("Usage: lyracore setup [PROJECT]")
+    if inputs.len == 2: root = inputs[1]
+    if root.len == 0: fail("Missing project directory")
   let w = newWorkspace(root,allowRun or cmd == "run",persist)
   let e = newEngine(w)
   proc arg(n:int): string =
@@ -116,6 +125,7 @@ proc main() =
     if inputs.len > 1 and arg(1) notin ["--stats","--cache"]: fail("Expected --stats or --cache")
     if "--stats" notin inputs and cmd == "clean": echo "Index: ",e.prune("index",0)
     if "--cache" notin inputs: echo "Counters: ",e.prune("stats",0)
+  of "setup": echo w.setup()
   of "on","off":
     w.rules(cmd=="on")
     echo "Project rules ", cmd

@@ -174,6 +174,34 @@ suite "Reader":
     let e=engine()
     discard e.readSmart("book.txt",10,11)
     check e.counts.readIn == "Line 10\nLine 11".len
+  test "explicit ranges page safely, including suffixes and wide lines":
+    let p=root / "pages.txt"
+    let line="ữ".repeat(25)
+    writeFile(p,toSeq(1..180).mapIt(line & $it).join("\n"))
+    let e=engine()
+    let first=e.readSmart(p,1,180)
+    check first.len<=CompactBytes and "[next: start_line=" in first
+    let next=first.split("start_line=")[1].split(']')[0].parseInt()
+    check (line & $next) in e.readSmart(p,next,180)
+    check (line & "180") in e.readSmart(p,1,180,force=true)
+    check engine().readSmart(p & "#L1-180")==first
+    writeFile(p,"ữ".repeat(3200) & "tail")
+    let preview=e.readSmart(p,1,1)
+    check preview.len<=CompactBytes and validateUtf8(preview) == -1
+    check "force_full" in preview and "[CACHED]" notin e.readSmart(p)
+    check "tail" in e.readSmart(p,1,1,force=true)
+  test "large outputs are recoverable without hiding undisplayed source":
+    let e=engine()
+    let p=root / "large.nim"
+    writeFile(p,"proc larger() =\n" & "  echo 12345\n".repeat(380) & "  echo 53689\n")
+    let sym=e.invoke("open_definition",%*{"file_path":p,"symbol_name":"larger"}).text
+    check sym.len<=CompactBytes and "force_full" in sym
+    check "53689" in e.readSmart(p,378,382)
+    let search=e.invoke("search_text",%*{"query":"echo 12345","max_results":200}).text
+    check search.len<=CompactBytes and "force_full" in search
+    let all=e.invoke("search_text",%*{"query":"echo 12345","max_results":200,"force_full":true}).text
+    check all.len>CompactBytes
+    removeFile(p)
   test "invalid ranges":
     let e = engine()
     expect ValueError: discard e.readSmart("book.txt",4,3)

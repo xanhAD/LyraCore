@@ -115,7 +115,7 @@ proc compactPage(lines: seq[string], first,last: int, seen: seq[Span]): string =
     result.add "Lines " & $cursor & "-" & $last & " of " & $lines.len & "\n"
     for i in cursor..last: result.add lines[i-1] & "\n"
   if seen.len>0: result.add "[force_full to restore]\n"
-  if last<lines.len: result.add "[next: " & $(last+1) & "]"
+  if last<lines.len: result.add "[next: start_line=" & $(last+1) & "]"
 
 proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     force = false, query = "", symbol = "", occurrence = 0, kind = reading): string =
@@ -139,7 +139,7 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     let selection = symbolSelection(text,ext,symbol,occurrence)
     view = selection.body
     # Definitions and line ranges share a snapshot, even across MCP tools.
-    if e.w.compact and selection.ranges.len in 1..16 and view.len < MaxReply:
+    if e.w.compact and selection.ranges.len in 1..16 and (force or view.len<=CompactBytes) and view.len < MaxReply:
       let snapshot = fileVersion(text)
       var locations = ""
       reused=true
@@ -164,17 +164,19 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     if a < 0 or b < 0: fail("Invalid line range")
     a = max(1, a)
     if a > lines.len: fail("start_line exceeds total line count")
-    if b == 0:
-      b = min(lines.len, a + e.w.pageSize - 1)
-      if e.w.compact and not force:
-        var size = 0
-        for i in a..b:
-          size += lines[i-1].len+1
-          if size>3200 and i>a:
-            b=i-1
-            break
+    if b == 0: b = min(lines.len, a + e.w.pageSize - 1)
     b = min(b, lines.len)
     if b < a: fail("Invalid line range")
+    # Cover explicit end_line and #Lx-y too. Reserve room for the range and
+    # continuation markers. An oversized single line is never marked as seen.
+    let compact=e.w.compact and not force
+    if compact:
+      var size=0
+      for i in a..b:
+        size+=lines[i-1].len+1
+        if size>CompactBytes-160 and i>a:
+          b=i-1
+          break
     if sliced or b < lines.len:
       view = "Lines " & $a & "-" & $b & " of " & $lines.len & "\n" & numbered(lines,a,b)
       if b < lines.len: view.add "[next: start_line=" & $(b+1) & ", end_line=" &
@@ -184,12 +186,22 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     if sliced:
       original=b-a
       for i in a..b: original+=lines[i-1].len
-    if e.w.compact and view.len < MaxReply:
+    if e.w.compact and view.len < MaxReply and
+        (force or view.len<=CompactBytes or b>a):
       let seen=e.views.recordRange(resolved,fileVersion(text),a,b)
       if not force and (seen.len>0 or (b-a>=10 and (sliced or b<lines.len))):
         shorter=compactPage(lines,a,b,seen)
         reused=seen.len>0
+        if shorter.len>CompactBytes and b>a:
+          shorter=compactPage(lines,a,b,@[])
+          reused=false
   if kind==reading: inc e.counts.reads
+  if e.w.compact and not force and view.len>CompactBytes and
+      (shorter.len==0 or shorter.len>CompactBytes):
+    # Never diff an incomplete preview or mistake an omitted line for a hit.
+    result=compactReply(view)
+    e.measure(original,result,kind)
+    return
   view = capped(view)
   let previous = e.views.observe(key,view)
   result = view

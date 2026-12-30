@@ -58,6 +58,8 @@ proc execute*(e: Engine, op: Operation): Outcome =
       if sourceBytes<0: sourceBytes=result.text.len
       result.text=cached
       inc e.counts.hits
+    elif not a{"force_full"}.getBool:
+      result.text=compactReply(result.text)
   if sourceBytes>=0: e.measure(sourceBytes,result.text,extraction)
 
 proc invoke*(e: Engine, name: string, args: JsonNode): Outcome =

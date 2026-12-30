@@ -6,6 +6,7 @@ export json
 const
   Version* = "0.1.0"
   MaxRead* = 8 * 1024 * 1024
+  CompactBytes* = 3200
   MaxReply* = 512 * 1024
   MaxSource* = 1024 * 1024
   SourceExt* = [".nim", ".nims", ".nimble", ".py", ".pyi", ".rs", ".go", ".js",
@@ -49,6 +50,15 @@ proc capped*(s: string, limit = MaxReply): string =
   const note = "\n[output limited, narrow the request]"
   if limit <= note.len: return prefix(note, limit)
   prefix(s, limit - note.len) & note
+
+proc compactReply*(s: string): string =
+  ## Show a recoverable preview, preferably ending at a whole line.
+  if s.len<=CompactBytes: return s
+  const note="\n[Preview. Narrow the request or set force_full=true.]"
+  result=prefix(s,CompactBytes-note.len)
+  let last=result.rfind('\n')
+  if last>result.len div 2: result.setLen(last)
+  result.add note
 
 proc atomicWrite*(path, data: string) =
   createDir(path.parentDir)

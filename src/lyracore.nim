@@ -18,7 +18,7 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   filter [mode]               Filter log data from stdin
   run COMMAND                 Run an explicit shell command, retain exit status
   status | stats              Inspect settings or accumulated local counters
-  web [port]                  Token dashboard (127.0.0.1:4242 by default)
+  web [port]                  Replace the local dashboard on this port (default 4242)
   ui [port]                   Same dashboard with a free port by default
   cache-prune [limit] [days]  Prune the optional persistent index
   clean [--stats|--cache]     Clear project counters or index (default both)
@@ -112,10 +112,11 @@ proc main() =
   of "status": echo pretty(w.config)
   of "stats": echo e.totals().stats
   of "ui", "web":
-    let port = if inputs.len == 1 or arg(1) == "--once": (if cmd == "web": 4242 else: 0)
+    let defaultPort = inputs.len == 1 or arg(1) == "--once"
+    let port = if defaultPort: (if cmd == "web": 4242 else: 0)
                elif arg(1) == "--port": parseInt(arg(2))
                else: parseInt(arg(1))
-    e.dashboard(port,"--once" in inputs)
+    e.dashboard(port, "--once" in inputs, automatic=defaultPort and cmd == "web")
   of "cache-prune":
     let limit = if inputs.len > 1: parseInt(arg(1)) else: 5000
     let days = if inputs.len > 2: parseInt(arg(2)) else: 30

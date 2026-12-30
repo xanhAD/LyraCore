@@ -42,7 +42,9 @@ From the extracted folder, start the dashboard for the same project your assista
 .\lyracore.exe --root 'D:\Projects\MyApp' web
 ```
 
-Open [127.0.0.1:4242](http://127.0.0.1:4242/). Switch between estimated tokens and measured bytes. The dashboard refreshes every 10 seconds, runs only on loopback, and needs no JavaScript. Use `web 4243` for a different port or `ui` for a free port. Press Ctrl+C to stop.
+Open the printed URL, normally [127.0.0.1:4242](http://127.0.0.1:4242/). Running `web` again asks the previous LyraCore dashboard on that port to exit, then serves the current project at the same address. Each project keeps its own counters.
+
+If another application or an older dashboard cannot release the default port, `web` selects a free one. An explicit port such as `web 4243` stays fixed and reports a conflict if unavailable. Use `ui` to run a separate dashboard alongside the first. The read-only page refreshes every 10 seconds on loopback. Press Ctrl+C to stop.
 
 For each file read, code extraction or filtered log, LyraCore compares the original full text with the returned content. It totals the UTF-8 bytes on each side and divides by four, rounding up. The difference estimates net savings across CLI and MCP. Each row rounds independently. Older counters appear as uncategorized. Model billing and conversation overhead are outside this estimate.
 

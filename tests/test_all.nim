@@ -1,4 +1,5 @@
 import std/[os, strutils, unittest, osproc, streams, tempfiles, sequtils, httpclient]
+import std/net
 import lyra/engine/[workspace, state, views]
 import lyra/analysis/[symbols, reader, repository]
 import lyra/app/[terminal, integration, dashboard]
@@ -360,6 +361,54 @@ suite "Token estimates":
     check "<script>" notin html
 
 suite "Local dashboard":
+  test "relaunch reclaims the same port for a different project with an open client":
+    let exe = getAppDir() / addFileExt("lyracore", ExeExt)
+    let old = startProcess(exe,args = ["ui","0","--root",root],options={poDaemon})
+    defer:
+      if old.running: old.terminate()
+      old.close()
+    let url = old.outputStream.readLine().splitWhitespace[1]
+    let port = url.split(':')[2].strip(chars={'/'})
+    let previous = newHttpClient(timeout=3000)
+    defer: previous.close()
+    check parseJson(previous.getContent(url & "api/status"))["project"].getStr == root.lastPathPart
+    let other = temp / "other workspace"
+    createDir(other)
+    let fresh = startProcess(exe,args = ["web",port,"--root",other],options={poDaemon,poStdErrToStdOut})
+    defer:
+      if fresh.running: fresh.terminate()
+      fresh.close()
+    let started = fresh.outputStream.readLine()
+    require url in started
+    check old.waitForExit(4000) == 0
+    let client = newHttpClient(timeout=3000)
+    defer: client.close()
+    check parseJson(client.getContent(url & "api/status"))["project"].getStr == other.lastPathPart
+    let last = startProcess(exe,args = ["ui","--port",port,"--once","--root",root],options={poDaemon,poStdErrToStdOut})
+    defer:
+      if last.running: last.terminate()
+      last.close()
+    require url in last.outputStream.readLine()
+    check fresh.waitForExit(4000) == 0
+    let finalClient = newHttpClient(timeout=3000)
+    defer: finalClient.close()
+    check parseJson(finalClient.getContent(url & "api/status"))["project"].getStr == root.lastPathPart
+    check last.waitForExit(4000) == 0
+
+  test "a foreign listener keeps its port and receives no shutdown request":
+    let foreign = net.newSocket()
+    defer: foreign.close()
+    foreign.bindAddr(net.Port(0), "127.0.0.1")
+    foreign.listen()
+    let port = foreign.getLocalAddr()[1]
+    let exe = getAppDir() / addFileExt("lyracore", ExeExt)
+    let child = startProcess(exe,args = ["web",$port,"--root",root],options={poDaemon,poStdErrToStdOut})
+    defer:
+      if child.running: child.terminate()
+      child.close()
+    check child.waitForExit(5000) == 1
+    check "lyracore ui" in child.outputStream.readLine()
+    check foreign.getLocalAddr()[1] == port
   test "renders metrics, denies other origins and cannot change settings":
     proc request(path: string, verb = HttpGet, origin = ""): (HttpCode, string) =
       let exe = getAppDir() / addFileExt("lyracore", ExeExt)

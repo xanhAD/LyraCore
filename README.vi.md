@@ -37,7 +37,9 @@ Sau khi chạy `nimble release`, thử các lệnh sau trong thư mục LyraCore
 
 ## Xem mức tiết kiệm token
 
-Chạy `lyracore web` trong thư mục dự án rồi mở [127.0.0.1:4242](http://127.0.0.1:4242/). Dùng `web 4243` để đổi cổng hoặc `ui` để chọn cổng trống. Bảng chỉ đọc, cập nhật mỗi 10 giây và chỉ lắng nghe trên 127.0.0.1. Dừng bằng Ctrl+C.
+Chạy `lyracore web` trong thư mục dự án rồi mở địa chỉ được in ra, mặc định là [127.0.0.1:4242](http://127.0.0.1:4242/). Chạy lại lệnh này để đóng bảng LyraCore trước đó và mở bảng của dự án hiện tại trên cùng cổng. Dữ liệu thống kê của từng dự án vẫn được giữ riêng.
+
+Nếu cổng mặc định do ứng dụng khác hoặc phiên LyraCore cũ chưa hỗ trợ tự đóng sử dụng, lệnh sẽ tự chọn cổng trống. Dùng `lyracore web 4243` khi cần cố định cổng. Khi chỉ định cổng, LyraCore sẽ báo nếu cổng đang bận và không thể chuyển giao. Dùng `lyracore ui` để mở thêm bảng song song. Bảng chỉ đọc, cập nhật mỗi 10 giây và chỉ lắng nghe trên 127.0.0.1. Dừng bằng Ctrl+C.
 
 - **Token** so sánh tổng kích thước tệp gốc hoặc log với phần LyraCore trả về qua CLI và MCP. Mỗi lần đọc một đoạn được so với việc gửi cả tệp cho lần đó. Chỉ tính đọc tệp, trích mã và lọc log. Chuyển sang **Byte** để xem số đo gốc.
 - Mỗi bên được quy đổi theo 4 byte UTF-8 mỗi token và làm tròn lên. Lấy tổng đầu vào trừ tổng đầu ra để tính mức tiết kiệm. Nếu đầu ra dài hơn, bảng báo mức tăng. Từng hàng được làm tròn riêng. Dữ liệu cũ nằm trong hàng **Chưa phân loại**.

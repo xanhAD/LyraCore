@@ -141,13 +141,90 @@ proc status*(c: Counts, name: string): JsonNode =
      "estimated":true, "tokensByAction":{"read":toJson(rows[0]),"extract":toJson(rows[1]),
      "log":toJson(rows[2]),"uncategorized":toJson(rows[3])}}
 
-proc dashboard*(e: Engine, port: int, once = false) =
+## Only two local LyraCore processes cooperate. No HTTP shutdown endpoint or PID lookup.
+when defined(windows):
+  from std/winlean import nil
+  const PortBusy = winlean.WSAEADDRINUSE
+  type StopSignal = winlean.Handle
+
+  proc openEvent(access, inherit: int32, name: WideCString): winlean.Handle
+    {.stdcall, dynlib: "kernel32", importc: "OpenEventW".}
+
+  proc eventName(port: int): string = "Local\\LyraCore.Dashboard.Stop." & $port
+
+  proc requestStop(port: int): bool =
+    const EventModifyState = 0x0002'i32
+    let handle = openEvent(EventModifyState, 0, newWideCString(eventName(port)))
+    if handle == 0: return false
+    defer: discard winlean.closeHandle(handle)
+    winlean.setEvent(handle) != 0
+
+  proc watchPort(port: int): StopSignal =
+    var name = newWideCString(eventName(port))
+    result = winlean.createEvent(nil, 0, 0, addr name[0])
+    if result == 0: raiseOSError(osLastError())
+
+  proc stopping(signal: StopSignal): bool =
+    winlean.waitForSingleObject(signal, 0) == winlean.WAIT_OBJECT_0
+
+  proc release(signal: StopSignal) = discard winlean.closeHandle(signal)
+else:
+  from std/posix import EADDRINUSE
+  const PortBusy = EADDRINUSE
+  type StopSignal = string
+
+  proc marker(port: int): string =
+    getCacheDir() / "lyracore" / "dashboard" / ($port & ".active")
+
+  proc requestStop(port: int): bool =
+    let path = marker(port)
+    try:
+      if not symlinkExists(path) and fileExists(path) and readText(path, 32) == "LyraCore web":
+        return tryRemoveFile(path)
+    except CatchableError: discard
+
+  proc watchPort(port: int): StopSignal =
+    result = marker(port)
+    atomicWrite(result, "LyraCore web")
+
+  proc stopping(signal: StopSignal): bool = not fileExists(signal)
+  proc release(signal: StopSignal) = discard tryRemoveFile(signal)
+
+proc startListener(server: AsyncHttpServer, port: int, automatic: bool) =
+  var requested = false
+  for attempt in 0..60:
+    try:
+      server.listen(Port(port), "127.0.0.1")
+      return
+    except OSError as err:
+      # Windows can report WSAEACCES for a port held exclusively by another app.
+      when defined(windows):
+        if automatic and err.errorCode == 10013:
+          server.close()
+          break
+      if port == 0 or err.errorCode != PortBusy: raise
+      server.close() # listen allocates a new socket on every attempt
+      # Signal only once. A third instance may be the new owner during retry.
+      if not requested:
+        requested = requestStop(port)
+        if not requested and attempt >= 2: break
+      sleep(50)
+  if automatic:
+    server.listen(Port(0), "127.0.0.1")
+    stderr.writeLine("Port ", port, " is busy. Using a free port instead.")
+  else:
+    fail("Port " & $port & " is still in use. Try lyracore ui for a free port.")
+
+proc dashboard*(e: Engine, port: int, once = false, automatic = false) =
   if port notin 0..65535: fail("Invalid port")
   let name = e.w.root.lastPathPart
-  let server = newAsyncHttpServer(reuseAddr=false,maxBody=1024)
-  server.listen(Port(port),"127.0.0.1")
+  let server = newAsyncHttpServer(reuseAddr=not defined(windows),maxBody=1024)
+  startListener(server, port, automatic)
   defer: server.close()
-  let host = "127.0.0.1:" & $server.getPort.uint16
+  let bound = server.getPort.uint16.int
+  let signal = watchPort(bound)
+  defer: signal.release()
+  let host = "127.0.0.1:" & $bound
   let completed = newFuture[void]("dashboard.once")
   proc respondLocal(req: Request) {.async, gcsafe.} =
     let origin = req.headers.getOrDefault("Origin")
@@ -174,8 +251,13 @@ proc dashboard*(e: Engine, port: int, once = false) =
       if not completed.finished: completed.complete()
   echo "LyraCore  http://",host,"/  (Ctrl+C to stop)"
   stdout.flushFile()
-  if once:
-    waitFor server.acceptRequest(handleOne)
-    discard waitFor completed.withTimeout(5000)
-  else:
-    while true: waitFor server.acceptRequest(respondLocal)
+  while true:
+    let pending = if once: server.acceptRequest(handleOne)
+                  else: server.acceptRequest(respondLocal)
+    while not pending.finished:
+      if signal.stopping(): return
+      poll(100)
+    pending.read()
+    if once:
+      discard waitFor completed.withTimeout(5000)
+      return

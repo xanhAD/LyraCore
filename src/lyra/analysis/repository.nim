@@ -1,5 +1,5 @@
 import std/[os, strutils, sets, tables, algorithm, editdistance]
-import ../engine/[workspace, state]
+import ../engine/[workspace, state, views]
 import symbols, reader
 
 type
@@ -112,16 +112,22 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
   if count == 0: result = "No matches for " & q
   result.add r.summary
 
-proc traceContext*(e: Engine, symbol, root: string, limit: int): string =
+proc traceContext*(e: Engine, symbol, root: string, limit: int,
+    includeBody=false, force=false): string =
   ## Resolve declaration and use sites against one snapshot per file.
   var report: Report
   var defs,uses: seq[string]
+  var candidate: tuple[path,name,text:string, first,last:int]
+  var matches=0
   var more = false
   for (path,name,ext,text) in scan(e,root,report,true):
     var declared: HashSet[int]
     for item in e.indexFile(path,text):
       if sameName(item.name,symbol,ext):
         declared.incl item.first
+        inc matches
+        if includeBody and matches==1:
+          candidate=(path,name,text,item.first,item.last)
         if defs.len < limit:
           defs.add name & ":" & $item.first & "  " & item.signature
         else: more = true
@@ -139,10 +145,24 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int): string =
           firstUse=false
           break
       if uses.len >= limit: break
+  let refs=if uses.len>0: uses.join("\n") else: "(none)"
+  let suffix=(if more: "\n[results limited]" else: "") & report.summary
+  # Never guess between overloads, even when max_results hides a candidate.
+  if includeBody and matches==1:
+    let lines=candidate.text.splitLines
+    let first=candidate.first
+    let last=candidate.last
+    if first>=1 and last>=first and last<=lines.len:
+      let header=candidate.name & ":" & $first & "-" & $last & "\n"
+      let body=lines[first-1..last-1].join("\n")
+      let answer=header & body & "\nUses\n" & refs & suffix
+      if answer.len <= (if e.w.compact and not force: CompactBytes else: MaxReply):
+        if e.w.compact:
+          discard e.views.recordRange(candidate.path,fileVersion(candidate.text),first,last)
+        return answer
+      return header & "[Body too large. Use read_view on this range or force_full.]\nUses\n" & refs & suffix
   result = "Definitions\n" & (if defs.len > 0: defs.join("\n") else: "(none)") &
-    "\nUsage candidates\n" & (if uses.len > 0: uses.join("\n") else: "(none)")
-  if more: result.add "\n[results limited]"
-  result.add report.summary
+    "\nUsage candidates\n" & refs & suffix
 
 proc rankModules(files: var seq[Module]) =
   ## Score distinct callers and direct neighbors of a pinned file exactly once.

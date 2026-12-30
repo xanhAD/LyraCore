@@ -48,10 +48,10 @@ proc descriptors(): Registry =
                      "openWorldHint":tool == Action.runTask}}
     if tool in CachedTools:
       result[tool]["inputSchema"]["properties"]["force_full"] = %*{"type":"boolean"}
-  register(Action.readView,"Read a symbol, query or 1-based line range. Skips unchanged lines.",
+  register(Action.readView,"Read a symbol, query or 1-based lines.",
     {"file_path":file, "force_full":flag("Bypass cache and paging"),
      "query":str("Literal text or dependency",256), "symbol":symbol,
-     "occurrence":idx,"start_line":line,"end_line":line}, ["file_path"])
+     "ranges":str("Disjoint lines, e.g. 3-8,20,41-50",160), "occurrence":idx,"start_line":line,"end_line":line}, ["file_path"])
   register(Action.outlineFile,"Signatures and line ranges.",
     {"file_path":file}, ["file_path"])
   register(Action.openDefinition,"Read one implementation.",
@@ -77,8 +77,8 @@ proc descriptors(): Registry =
   register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
-  register(Action.symbolContext,"Find definitions and uses together.",
-    {"symbol_name":symbol,"root_path":root,"max_results":limit},["symbol_name"])
+  register(Action.symbolContext,"Find definitions and uses. include_body adds a unique implementation.",
+    {"symbol_name":symbol,"root_path":root,"max_results":limit,"include_body":{"type":"boolean"}},["symbol_name"])
 
 let registry = descriptors()
 

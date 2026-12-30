@@ -20,7 +20,7 @@ proc execute*(e: Engine, op: Operation): Outcome =
   case op.action
   of Action.readView:
     result.text = e.readSmart(file, a{"start_line"}.getInt, a{"end_line"}.getInt,
-      a{"force_full"}.getBool, query, a{"symbol"}.getStr, nth)
+      a{"force_full"}.getBool, query, a{"symbol"}.getStr, nth, ranges=a{"ranges"}.getStr)
   of Action.openDefinition:
     result.text=e.readSmart(file,force=a{"force_full"}.getBool,symbol=sym,occurrence=nth,kind=extraction)
   of Action.outlineFile:
@@ -34,7 +34,7 @@ proc execute*(e: Engine, op: Operation): Outcome =
   of Action.traceName: result.text = e.search(sym,root,limit)
   of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool)
   of Action.symbolContext:
-    result.text = e.traceContext(sym,root,limit)
+    result.text = e.traceContext(sym,root,limit,a{"include_body"}.getBool,a{"force_full"}.getBool)
   of Action.listPaths:
     result.text = e.directoryTree(root,a{"max_depth"}.getInt(4))
   of Action.projectBrief:

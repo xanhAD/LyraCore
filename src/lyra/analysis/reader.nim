@@ -117,8 +117,45 @@ proc compactPage(lines: seq[string], first,last: int, seen: seq[Span]): string =
   if seen.len>0: result.add "[force_full to restore]\n"
   if last<lines.len: result.add "[next: start_line=" & $(last+1) & "]"
 
+proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
+  ## One file snapshot, up to eight ordered ranges. No intervening lines.
+  let lines=text.splitLines
+  let count=lines.len-ord(lines.len>1 and lines[^1].len==0 and text.endsWith('\n'))
+  var spans: seq[Span]
+  var original=0
+  for part in ranges.split(','):
+    var spec="#L" & part.strip
+    var first,last:int
+    parseSuffix(spec,first,last)
+    if spec.len>0 or first<1 or last>count or spans.len>=8 or
+        (spans.len>0 and spans[^1].last>=first):
+      fail("Use up to 8 ordered, non-overlapping ranges within the file")
+    spans.add (first,last)
+    if result.len>0: result.add '\n'
+    result.add "L" & $first & (if last>first: "-" & $last else: "") & "\n"
+    for i in first..last:
+      if i>first: result.add '\n'
+      result.add lines[i-1]
+      original+=lines[i-1].len+ord(i>first)
+      if result.len>MaxReply: fail("Response too large. Select fewer lines")
+  inc e.counts.reads
+  if e.w.compact:
+    if not force and result.len>CompactBytes:
+      result=compactReply(result)
+    else:
+      let version=fileVersion(text)
+      var seen=true
+      for span in spans:
+        let prior=e.views.recordRange(path,version,span.first,span.last)
+        if prior.len!=1 or prior[0]!=span: seen=false
+      const note="[CACHED] unchanged, force_full to restore"
+      if seen and not force and result.len>note.len:
+        result=note
+        inc e.counts.hits
+  e.measure(original,result,reading)
+
 proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
-    force = false, query = "", symbol = "", occurrence = 0, kind = reading): string =
+    force = false, query = "", symbol = "", occurrence = 0, kind = reading, ranges = ""): string =
   var path = file
   var a = startLine
   var b = endLine
@@ -127,8 +164,9 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   let text = readText(resolved)
   let ext = resolved.splitFile.ext.toLowerAscii
   let sliced = a != 0 or b != 0
-  if ord(sliced)+ord(symbol.len > 0)+ord(query.len > 0)>1:
+  if ord(sliced)+ord(symbol.len > 0)+ord(query.len > 0)+ord(ranges.len > 0)>1:
     fail("Choose one of range, symbol or query")
+  if ranges.len>0: return e.readRanges(resolved,text,ranges,force)
   var key = $(%*[resolved, a,b,query,symbol,occurrence])
   var view, shorter: string
   var reused = false

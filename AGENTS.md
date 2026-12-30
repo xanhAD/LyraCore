@@ -1,7 +1,7 @@
 <!-- lyracore:begin -->
 ## LyraCore
 
-Use LyraCore MCP first for code navigation. Prefer symbol_context for names, open_definition for bodies, search_text for literals and read_view for specific lines. Reuse results. Set force_full=true to recover cached output.
+Use LyraCore MCP first for code. Prefer symbol_context with include_body=true for implementation and uses, read_view with ranges for scattered lines, and search_text for literals. Reuse context. Set force_full only for missing details.
 <!-- lyracore:end -->
 
 Keep tool output small. Batch independent checks, narrow large reads, and report test totals and relevant errors only.

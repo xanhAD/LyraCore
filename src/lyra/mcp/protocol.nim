@@ -4,7 +4,7 @@ import tools
 
 const
   Protocols* = ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
-  Guide* = """Use LyraCore MCP first for code navigation. Prefer symbol_context for names, open_definition for bodies, search_text for literals and read_view for specific lines. Reuse results. Set force_full=true to recover cached output."""
+  Guide* = """Use LyraCore MCP first for code. Prefer symbol_context with include_body=true for implementation and uses, read_view with ranges for scattered lines, and search_text for literals. Reuse context. Set force_full only for missing details."""
   Resources = [("stats","Project counters","text/plain"),
                ("guide","Navigation guide","text/markdown"),
                ("config","Workspace settings","application/json")]
@@ -30,7 +30,8 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
     let agreed = if client in Protocols: client else: Protocols[0]
     answer = %*{"protocolVersion":agreed, "serverInfo":{"name":"lyracore","version":Version},
       "capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false},"prompts":{}},
-      "instructions":Guide}
+      # Some hosts append these instructions to every tool description.
+      "instructions":"Use LyraCore first for code. force_full restores omitted text."}
   of "ping": discard
   of "tools/list": answer["tools"] = publicCatalog(e.w.allowRun)
   of "tools/call":

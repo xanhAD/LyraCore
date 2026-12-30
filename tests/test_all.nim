@@ -202,6 +202,24 @@ suite "Reader":
     let all=e.invoke("search_text",%*{"query":"echo 12345","max_results":200,"force_full":true}).text
     check all.len>CompactBytes
     removeFile(p)
+  test "one request for scattered lines, no gaps or phantom cache hits":
+    let e=engine()
+    let args= %*{"file_path":"book.txt","ranges":"1-3, 12, 51-55"}
+    let output=e.invoke("read_view",args).text
+    check "Line 3\nL12\nLine 12" in output and "Line 55" in output
+    check "Line 4" notin output and "Line 13" notin output
+    check "Line 31" in e.readSmart("book.txt",29,37)
+    check "[CACHED]" in e.invoke("read_view",args).text
+    args["force_full"]= %true
+    check output==e.invoke("read_view",args).text
+    check e.counts.reads==4
+  test "scattered lines reject invalid or mixed selectors":
+    let e=engine()
+    for bad in ["0,2","1-4,3","1-3,2-8","3,1",",2","1,", "101","-1","3-1","1,2,3,4,5,6,7,8,9"]:
+      expect ValueError: discard e.readSmart("book.txt",ranges=bad)
+    expect ValueError: discard e.readSmart("book.txt#L2",ranges="2,5")
+    expect ValueError: discard e.readSmart("book.txt",query="Line",ranges="2,5")
+    expect ValueError: discard e.readSmart("key.pem",ranges="1,2",force=true)
   test "invalid ranges":
     let e = engine()
     expect ValueError: discard e.readSmart("book.txt",4,3)
@@ -290,6 +308,18 @@ suite "Definitions, evidence and ranking":
     check "proc helloWorld" in sections[0]
     check "proc helloWorld" notin sections[1]
     check "hello_world(4)" in sections[1]
+  test "one symbol request includes a unique implementation and uses":
+    let e=engine()
+    let args= %*{"symbol_name":"greet","include_body":true}
+    let code=e.invoke("symbol_context",args).text
+    check "return 42" in code and "return A().greet()" in code
+    check "def greet" in code and code.count("def greet")==1
+    check "[CACHED]" in e.invoke("symbol_context",args).text
+    args["force_full"]= %true
+    check code==e.invoke("symbol_context",args).text
+    let overloaded=e.traceContext("helloWorld",".",1,includeBody=true)
+    check "Definitions" in overloaded and "result = g.name" notin overloaded
+    check "return 42" notin e.traceContext("greet",".",5)
   test "focus and hard byte budget":
     let e = engine()
     let m = e.repoMap(budget=48,focus = @["lib.py"])

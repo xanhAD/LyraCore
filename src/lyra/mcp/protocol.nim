@@ -1,0 +1,106 @@
+import std/unicode
+import ../engine/[workspace, state]
+import tools
+
+const
+  Protocols* = ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
+  Guide* = """Prefer the LyraCore MCP server for code navigation in this workspace.
+For an unfamiliar project, use project_brief. For a named routine, use symbol_context
+to see its declaration and callers, then open_definition for the implementation.
+Use read_view for specific lines. If LyraCore is unavailable, use the local CLI."""
+  Resources = [("stats","Project counters","text/plain"),
+               ("guide","Navigation guide","text/markdown"),
+               ("config","Workspace settings","application/json")]
+  PromptName = "plan_change"
+  MaxFrame = 4 * 1024 * 1024
+
+proc rpcError(id: JsonNode, code: int, message: string): JsonNode =
+  %*{"jsonrpc":"2.0","id":id,"error":{"code":code,"message":capped(message,1024)}}
+
+proc dispatch*(e: Engine, req: JsonNode): JsonNode =
+  if req.kind != JObject or req{"jsonrpc"}.getStr != "2.0" or req{"method"}.getStr.len == 0:
+    return rpcError(newJNull(), -32600, "Invalid request")
+  let id = req{"id"}
+  if id == nil: return nil
+  if id.kind notin {JInt,JString}: return rpcError(newJNull(),-32600,"Invalid id")
+  let action = req["method"].getStr
+  let p = if "params" in req: req["params"] else: newJObject()
+  if p.kind != JObject: return rpcError(id,-32602,"Expected object params")
+  var answer = newJObject()
+  case action
+  of "initialize":
+    let client = p{"protocolVersion"}.getStr
+    let agreed = if client in Protocols: client else: Protocols[0]
+    answer = %*{"protocolVersion":agreed, "serverInfo":{"name":"lyracore","version":Version},
+      "capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false},"prompts":{}},
+      "instructions":Guide}
+  of "ping": discard
+  of "tools/list": answer["tools"] = publicCatalog(e.w.allowRun)
+  of "tools/call":
+    let name = p{"name"}.getStr
+    let args = if "arguments" in p: p["arguments"] else: newJObject()
+    var op: Operation
+    try: op = prepare(name,args)
+    except ValueError as ex: return rpcError(id,-32602,ex.msg)
+    var reply: tuple[text:string, failed:bool]
+    try: reply = e.execute(op)
+    except CatchableError as ex: reply = (capped(ex.msg,2048),true)
+    e.noteMcpCall($op.action,reply.failed)
+    answer = %*{"content":[{"type":"text","text":reply.text}],"isError":reply.failed}
+  of "resources/templates/list": answer["resourceTemplates"] = newJArray()
+  of "resources/list":
+    var items = newJArray()
+    for (key,title,mime) in Resources:
+      items.add %*{"uri":"lyracore://" & key,"name":title,"mimeType":mime}
+    answer["resources"] = items
+  of "resources/read":
+    let uri = p{"uri"}.getStr
+    for (key,_,mime) in Resources:
+      if uri == "lyracore://" & key:
+        let body = case key
+          of "config": $e.w.config
+          of "stats": e.totals().stats
+          else: Guide
+        answer = %*{"contents":[{"uri":uri,"mimeType":mime,"text":body}]}
+    if "contents" notin answer: return rpcError(id,-32002,"Resource not found")
+  of "prompts/list":
+    answer = %*{"prompts":[{"name":PromptName,"description":"Plan a focused code change",
+      "arguments":[{"name":"task_description","required":true}]}]}
+  of "prompts/get":
+    let description = p{"arguments","task_description"}.getStr
+    if p{"name"}.getStr != PromptName or description.len == 0:
+      return rpcError(id,-32602,"Expected plan_change and task_description")
+    let request = %*{"type":"text","text":description & "\n\n" & Guide}
+    answer = %*{"description":"Inspect related code before proposing a change",
+      "messages":[{"role":"user","content":request}]}
+  else: return rpcError(id,-32601,"Unrecognized method")
+  %*{"jsonrpc":"2.0","id":id,"result":answer}
+
+proc handle*(e: Engine, line: string): string =
+  if line.len > MaxFrame: return $rpcError(newJNull(),-32600,"Request too large")
+  if validateUtf8(line) != -1: return $rpcError(newJNull(),-32700,"Invalid UTF-8")
+  try:
+    let answer = e.dispatch(parseJson(line))
+    if not answer.isNil: result = $answer
+  except JsonParsingError:
+    result = $rpcError(newJNull(),-32700,"Parse error")
+  except CatchableError as ex:
+    result = $rpcError(newJNull(),-32603,ex.msg)
+
+proc serve*(e: Engine) =
+  ## Read one bounded JSON object per line. stdout is reserved for MCP.
+  var line = newStringOfCap(4096)
+  while true:
+    var ch: char
+    try: ch = stdin.readChar()
+    except EOFError:
+      if line.len == 0: break
+      ch = '\n'
+    if ch == '\n':
+      if line.len > 0:
+        let answer = e.handle(line)
+        if answer.len > 0:
+          stdout.writeLine(answer)
+          stdout.flushFile()
+      line.setLen(0)
+    elif line.len <= MaxFrame: line.add ch

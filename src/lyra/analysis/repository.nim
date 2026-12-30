@@ -1,0 +1,201 @@
+import std/[os, strutils, sets, tables, algorithm, editdistance]
+import ../engine/[workspace, state]
+import symbols, reader
+
+type
+  Report = object
+    files, skipped, bytes: int
+    limited: bool
+  Module = object
+    name: string
+    defs: seq[Symbol]
+    uses: HashSet[string]
+    incoming, proximity: int
+    pinned: bool
+
+proc summary(r: Report): string =
+  if r.limited: result.add "\n[scan limit reached]"
+  if r.skipped > 0: result.add "\n[skipped oversized or unreadable files: " & $r.skipped & "]"
+
+iterator scan(e: Engine, root: string, report: var Report, sourceOnly: bool):
+    tuple[path, name, ext, text:string] =
+  let listing = e.w.listFiles(root, sourceOnly=sourceOnly)
+  report.limited = listing.limited
+  report.skipped = listing.skipped
+  for path in listing.paths:
+    if shielded(path): continue
+    var text: string
+    try: text = readText(path, MaxSource)
+    except CatchableError:
+      inc report.skipped
+      continue
+    report.bytes += text.len
+    if report.bytes > 64*1024*1024:
+      report.limited = true
+      break
+    inc report.files
+    yield (path, path.relativePath(e.w.root).slash, path.splitFile.ext.toLowerAscii, text)
+
+proc directoryTree*(e: Engine, root = ".", depth = 4): string =
+  let dir = e.w.resolve(root,true)
+  let listing = e.w.listFiles(root, depth)
+  result = dir.lastPathPart & "/\n"
+  var prev: seq[string]
+  var paths = listing.paths
+  paths.sort()
+  for path in paths:
+    let parts = path.relativePath(dir).slash.split('/')
+    var shared = 0
+    while shared < min(parts.len,prev.len) and parts[shared] == prev[shared]: inc shared
+    for i in shared .. parts.high:
+      result.add repeat("  ",i+1) & parts[i] & (if i < parts.high: "/\n" else: "\n")
+    prev = parts
+    if result.len > 64000: return capped(result,64000)
+  if listing.limited: result.add "[scan limit reached]"
+
+proc findSymbol*(e: Engine, query: string, root = ".", exact = false, limit = 15): string =
+  if query.len notin 1..160: fail("Symbol name must have 1–160 bytes")
+  let q = query.toLowerAscii
+  var hits: seq[(int,string)]
+  var r: Report
+  for (path,name,ext,text) in scan(e, root,r,true):
+    for sym in e.indexFile(path,text):
+      let s = sym.name.toLowerAscii
+      var rank = 0
+      if not sameName(sym.name,query,ext):
+        if exact: continue
+        if q == s: rank = 1
+        elif s.startsWith(q): rank = 2
+        elif q in s: rank = 3
+        elif q.len >= 3 and abs(q.len - s.len) <= 2 and editDistanceAscii(s,q) <= 2: rank = 4
+        else: continue
+      hits.add (rank,name & ":" & $sym.first & "  " & sym.signature)
+      if hits.len > limit*4:
+        hits.sort()
+        hits.setLen(limit)
+  hits.sort()
+  if hits.len == 0: result = "No definition found for " & query
+  for (rank,line) in hits[0 ..< min(hits.len,limit)]:
+    if rank == 4:
+      if hits[0][0] < 4: break
+      result.add "[similar] "
+    result.add line & "\n"
+  result.add r.summary
+
+proc search*(e: Engine, q: string, root = ".", limit = 25,
+             references = true, sensitive = true): string =
+  if q.len == 0: fail("Empty query")
+  var r: Report
+  var count = 0
+  let needle = if sensitive: q else: q.toLowerAscii
+  for (_,name,ext,text) in scan(e, root,r,references):
+    let lines = text.splitLines
+    let code = if references: masked(lines, ext) else: lines
+    for i,line in code:
+      var found = false
+      if references:
+        for word in identifiers(line):
+          if sameName(word,q,ext):
+            found = true
+            break
+      else:
+        found = needle in (if sensitive: line else: line.toLowerAscii)
+      if found:
+        inc count
+        result.add name & ":" & $(i+1) & "  " & capped(lines[i].strip,320) & "\n"
+        if count >= limit:
+          result.add "[result limit reached]"
+          return
+  if count == 0: result = "No matches for " & q
+  result.add r.summary
+
+proc traceContext*(e: Engine, symbol, root: string, limit: int): string =
+  ## Resolve declaration and use sites against one snapshot per file.
+  var report: Report
+  var defs,uses: seq[string]
+  var more = false
+  for (path,name,ext,text) in scan(e,root,report,true):
+    var declared: HashSet[int]
+    for item in e.indexFile(path,text):
+      if sameName(item.name,symbol,ext):
+        declared.incl item.first
+        if defs.len < limit:
+          defs.add name & ":" & $item.first & "  " & item.signature
+        else: more = true
+    if uses.len >= limit:
+      more = true
+      continue
+    let lines = text.splitLines
+    for i,code in masked(lines,ext):
+      if i+1 in declared: continue
+      for word in identifiers(code):
+        if sameName(word,symbol,ext):
+          uses.add name & ":" & $(i+1) & "  " & capped(lines[i].strip,300)
+          break
+      if uses.len >= limit: break
+  result = "Definitions\n" & (if defs.len > 0: defs.join("\n") else: "(none)") &
+    "\nUsage candidates\n" & (if uses.len > 0: uses.join("\n") else: "(none)")
+  if more: result.add "\n[results limited]"
+  result.add report.summary
+
+proc rankModules(files: var seq[Module]) =
+  ## Score distinct callers and direct neighbors of a pinned file exactly once.
+  var source = initTable[string,int]()
+  for i,file in files:
+    for item in file.defs:
+      if item.kind in ["let","const","val","var"] or item.name.len < 3: continue
+      let owner = source.getOrDefault(item.name,i)
+      source[item.name] = if owner == i: i else: -1
+  for i in 0..<files.len:
+    var targets: HashSet[int]
+    for word in files[i].uses:
+      let destination = source.getOrDefault(word,-1)
+      if destination >= 0 and destination != i: targets.incl destination
+    for dest in targets:
+      inc files[dest].incoming
+      if files[i].pinned: inc files[dest].proximity
+      if files[dest].pinned: inc files[i].proximity
+  files.sort(proc(a,b:Module):int =
+    result = cmp((b.pinned,b.proximity,b.incoming),(a.pinned,a.proximity,a.incoming))
+    if result == 0: result = cmp(a.name,b.name))
+
+proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[]): string =
+  let ceiling = budget*4
+  var report: Report
+  var files: seq[Module]
+  for (path,name,ext,text) in scan(e, root,report,true):
+    var file = Module(name: name, defs: e.indexFile(path,text))
+    for f in focus:
+      if name == f.slash or path.slash == f.slash or name.endsWith("/" & f.slash):
+        file.pinned = true
+    for line in masked(text.splitLines,ext):
+      for word in identifiers(line):
+        if word.len in 2..160 and file.uses.len < 3000: file.uses.incl word
+    files.add file
+  rankModules(files)
+  result = "Repository map (" & $files.len & " files)" & report.summary & "\n"
+  var blocks: seq[string]
+  var space = ceiling - result.len - 24
+  # Reserve one location per module before spending remaining bytes on details.
+  for file in files:
+    var head = file.name & "\n"
+    if file.defs.len > 0:
+      head.add "  " & $file.defs[0].first & " " & capped(file.defs[0].signature,90) & "\n"
+    if head.len > space:
+      if blocks.len == 0:
+        blocks.add capped(head,space)
+        space = 0
+      break
+    blocks.add head
+    space -= head.len
+  for level in 1..7:
+    for i,group in blocks.mpairs:
+      if level >= files[i].defs.len: continue
+      let item = files[i].defs[level]
+      let row = "  " & $item.first & " " & item.signature & "\n"
+      if row.len <= space:
+        group.add row
+        space -= row.len
+  result.add blocks.join("")
+  if files.len > blocks.len: result.add "+" & $(files.len - blocks.len) & " more files"
+  result = capped(result,ceiling)

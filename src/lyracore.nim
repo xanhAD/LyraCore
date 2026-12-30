@@ -1,0 +1,136 @@
+import std/[os, strutils]
+import lyra/engine/[workspace, state]
+import lyra/mcp/[tools, protocol]
+import lyra/app/[integration, terminal, dashboard]
+
+const Help = "LyraCore " & Version & """  •  local code navigation for MCP
+Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
+
+  mcp | server                Serve JSON-RPC on stdio (default)
+  tools                       List MCP tools and schemas
+  call TOOL [JSON]            Call a tool once with a JSON arguments object
+  map [budget] | tree [depth] Inspect the project
+  read PATH [first [last]]    Read text or PATH#L10-25
+  outline PATH                List declarations
+  symbol PATH NAME [index]    Print a definition or a specific overload
+  find NAME | refs NAME       Find definitions or code references
+  context NAME | search TEXT  Inspect a symbol or find literal text
+  filter [mode]               Filter log data from stdin
+  run COMMAND                 Run an explicit shell command, retain exit status
+  status | stats              Inspect settings or accumulated local counters
+  web [port]                  Token dashboard (127.0.0.1:4242 by default)
+  ui [port]                   Same dashboard with a free port by default
+  cache-prune [limit] [days]  Prune the optional persistent index
+  clean [--stats|--cache]     Clear project counters or index (default both)
+  on | off                    Add/remove the managed AGENTS.md section
+  output [on|off]             Get/set compact mode in lyracore.json
+  client-config               Print an MCP configuration for this root
+  install | uninstall         Register/remove lyracore in Codex for this user
+  --version | --help          Version or usage
+
+Paths must stay inside the workspace. --persist enables a disk symbol index.
+--allow-run grants shell access to the MCP client. Only use with trusted clients."""
+
+proc main() =
+  let args = commandLineParams()
+  var root = "."
+  var inputs: seq[string]
+  var persist, allowRun: bool
+  var i = 0
+  while i < args.len:
+    let arg = args[i]
+    case arg
+    of "--root":
+      inc i
+      if i >= args.len: fail("Missing --root directory")
+      root = args[i]
+    of "--persist": persist = true
+    of "--allow-run": allowRun = true
+    of "--help","-h","help":
+      echo Help
+      return
+    of "--version","version","-v":
+      echo "lyracore ",Version
+      return
+    of "run":
+      if inputs.len == 0:
+        inputs.add args[i..^1]
+        break
+      inputs.add arg
+    else:
+      if arg.startsWith("--root="): root = arg[7..^1]
+      else: inputs.add arg
+    inc i
+  let cmd = if inputs.len > 0: inputs[0] else: "mcp"
+  let w = newWorkspace(root,allowRun or cmd == "run",persist)
+  let e = newEngine(w)
+  proc arg(n:int): string =
+    if n >= inputs.len: fail("Missing argument. See lyracore --help")
+    inputs[n]
+  proc call(name:string, params:JsonNode) =
+    let reply = e.invoke(name,params)
+    echo reply.text
+    if reply.failed: quit(1)
+  case cmd
+  of "server","mcp": e.serve()
+  of "tools": echo pretty(publicCatalog(w.allowRun))
+  of "call": call(arg(1), if inputs.len>2: parseJson(arg(2)) else: newJObject())
+  of "map": call("project_brief",%*{"max_tokens":if inputs.len>1: parseInt(arg(1)) else: w.budget})
+  of "tree": call("list_paths",%*{"max_depth":if inputs.len>1: parseInt(arg(1)) else: 4})
+  of "read":
+    var a = %*{"file_path":arg(1)}
+    if inputs.len > 2: a["start_line"] = %parseInt(arg(2))
+    if inputs.len > 3: a["end_line"] = %parseInt(arg(3))
+    call("read_view",a)
+  of "outline": call("outline_file",%*{"file_path":arg(1)})
+  of "symbol":
+    var a = %*{"file_path":arg(1),"symbol_name":arg(2)}
+    if inputs.len > 3: a["occurrence"] = %parseInt(arg(3))
+    call("open_definition",a)
+  of "find": call("locate_name",%*{"query":arg(1)})
+  of "refs": call("trace_name",%*{"symbol_name":arg(1)})
+  of "context": call("symbol_context",%*{"symbol_name":arg(1)})
+  of "search": call("search_text",%*{"query":arg(1)})
+  of "filter": call("condense_log",%*{"raw_output":stdin.readAll,
+      "output_type":if inputs.len>1: arg(1) else: "auto"})
+  of "run":
+    discard arg(1)
+    let shell = if inputs.len == 2: arg(1) else: quoteShellCommand(inputs[1..^1])
+    let run = e.runSmart(shell)
+    e.saveStats()
+    echo run.output
+    quit(run.code)
+  of "status": echo pretty(w.config)
+  of "stats": echo e.totals().stats
+  of "ui", "web":
+    let port = if inputs.len == 1 or arg(1) == "--once": (if cmd == "web": 4242 else: 0)
+               elif arg(1) == "--port": parseInt(arg(2))
+               else: parseInt(arg(1))
+    e.dashboard(port,"--once" in inputs)
+  of "cache-prune":
+    let limit = if inputs.len > 1: parseInt(arg(1)) else: 5000
+    let days = if inputs.len > 2: parseInt(arg(2)) else: 30
+    if limit < 0 or days notin 0..36500: fail("Invalid pruning parameters")
+    echo "Pruned ",e.prune("index",limit,days)," entries"
+  of "clean","reset-stats":
+    if inputs.len > 1 and arg(1) notin ["--stats","--cache"]: fail("Expected --stats or --cache")
+    if "--stats" notin inputs and cmd == "clean": echo "Index: ",e.prune("index",0)
+    if "--cache" notin inputs: echo "Counters: ",e.prune("stats",0)
+  of "on","off":
+    w.rules(cmd=="on")
+    echo "Project rules ", cmd
+  of "output":
+    if inputs.len > 1:
+      if arg(1) notin ["on","off"]: fail("Use on or off")
+      w.setCompact(arg(1)=="on")
+    echo "Compact output: ", w.compact
+  of "client-config": echo pretty(w.clientConfig)
+  of "install","enable","disable","uninstall":
+    echo codexRegistration(cmd in ["install","enable"])
+  else: fail("Unknown command. See lyracore --help")
+
+when isMainModule:
+  try: main()
+  except CatchableError as ex:
+    stderr.writeLine("LyraCore: " & ex.msg)
+    quit(1)

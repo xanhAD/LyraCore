@@ -1,0 +1,441 @@
+import std/[os, strutils, unittest, osproc, streams, tempfiles, sequtils, httpclient]
+import lyra/engine/[workspace, state, views]
+import lyra/analysis/[symbols, reader, repository]
+import lyra/app/[terminal, integration, dashboard]
+import lyra/mcp/[tools, protocol]
+from std/unicode import validateUtf8
+when defined(windows):
+  from std/winlean import removeDirectoryW
+
+let temp = createTempDir("lyra-tests-", "")
+let root = temp / "project with spaces"
+let cache = temp / "cache"
+createDir(root / "src")
+let source = """type
+  Greeter* = object
+    name: string
+
+proc helloWorld*(g: Greeter,
+                 count: int = 1): string =
+  let prefix = "helloWorld(fake)"
+  # helloWorld is not code here
+  result = g.name
+
+proc helloWorld*(n: int): int = n + 1
+
+proc callIt() =
+  discard hello_world(4)
+"""
+writeFile(root / "src" / "hello.nim", source)
+writeFile(root / "lib.py", "class A:\n    def greet(self):\n        return 42\n\ndef run():\n    return A().greet()\n")
+writeFile(root / "book.txt", toSeq(1..100).mapIt("Line " & $it).join("\n"))
+writeFile(root / ".env.production","blocked")
+writeFile(root / "README.md","Tài liệu về HELLOWORLD")
+writeFile(root / ".gitignore","junk/\n*.tmp\n")
+writeFile(root / ".lyraignore", "hidden.*\n")
+writeFile(root / "hidden.nim","proc nope() = discard")
+writeFile(root / "key.pem","protected")
+writeFile(root / "bad.txt","not\0text")
+writeFile(root / "package-lock.json","""{"packages":{"node_modules/demo":{"version":"1.2.3"}}}""")
+writeFile(temp / "outside.txt", "outside")
+createDir(root / "junk")
+writeFile(root / "junk" / "junk.nim","discard")
+createDir(root / "node_modules")
+writeFile(root / "node_modules" / "junk.nim","discard")
+
+proc engine(run = false, persist = false): Engine =
+  newEngine(newWorkspace(root,run,persist,cache))
+
+suite "Workspace and limits":
+  test "paths, traversal and siblings":
+    let w = engine().w
+    check w.resolve("src/../lib.py") == root / "lib.py"
+    expect ValueError: discard w.resolve("../outside.txt")
+    expect ValueError: discard w.resolve(temp / "outside.txt")
+    expect ValueError: discard w.resolve("../project with spaces2",true)
+    expect ValueError: discard w.resolve("junk/junk.nim")
+  test "protected files stay blocked including force_full":
+    let e = engine()
+    for p in [".env.production","key.pem","bad.txt","hidden.nim","not-found"]:
+      expect ValueError: discard e.readSmart(p,force=true)
+  test "symlink exclusion where supported":
+    let link = root / "link.txt"
+    try: createSymlink(temp / "outside.txt", link)
+    except OSError: discard
+    if symlinkExists(link):
+      expect ValueError: discard engine().w.resolve("link.txt")
+      removeFile(link)
+    else:
+      when defined(windows):
+        let dir = temp / "linked"
+        createDir(dir)
+        writeFile(dir / "other.txt","outside")
+        let j = root / "junction"
+        let setup = execCmdEx("cmd.exe /d /c mklink /J " & quoteShell(j) & " " & quoteShell(dir),
+          options={poDaemon,poStdErrToStdOut})
+        require setup.exitCode == 0
+        check symlinkExists(j)
+        expect ValueError: discard engine().w.resolve("junction/other.txt")
+        check "other.txt" notin engine().directoryTree()
+        require removeDirectoryW(newWideCString(j)) != 0
+      else: skip()
+  test "tree ignores and depth":
+    let e = engine()
+    let tree = e.directoryTree()
+    check "hello.nim" in tree
+    for bad in ["junk.nim","key.pem","node_modules","hidden.nim",".env.production"]:
+      check bad notin tree
+    check "hello.nim" notin e.directoryTree(".",0)
+    check "hello.nim" in e.directoryTree("src",0)
+  test "UTF-8 budgets":
+    for i in 0..60:
+      let s = capped("xin chào 🔋".repeat(10),i)
+      check s.len <= i
+      check validateUtf8(s) == -1
+
+suite "Reader":
+  test "bounded revision clock and large-view fingerprints":
+    var views: ViewStore
+    for i in 0..400:
+      check views.observe($i, "view").status == initial
+    check views.observe("0", "view").status == initial
+    check views.observe("400", "view").status == identical
+    check views.observe("400", "changed").before == "view"
+    let large = repeat("A",150000)
+    check views.observe("large",large).status == initial
+    check views.observe("large",large).status == identical
+    check views.observe("large",large & "B").status == refreshed
+  test "cache metadata never inflates tiny views":
+    let e = engine()
+    writeFile(root / "tiny.txt","abc")
+    check e.readSmart("tiny.txt") == "abc"
+    check e.readSmart("tiny.txt") == "abc"
+  test "cache scopes by view and client":
+    let e = engine()
+    check "Lines 1-80 of 100" in e.readSmart("book.txt")
+    check "[CACHED]" in e.readSmart("book.txt")
+    check "100: Line 100" in e.readSmart("book.txt#L99-L100")
+    check "[CACHED]" in e.readSmart("book.txt",99,100)
+    check "Line 100" in e.readSmart("book.txt",force=true)
+    check "Lines 1-80" in engine().readSmart("book.txt")
+    check e.counts.hits == 2
+  test "invalid ranges":
+    let e = engine()
+    expect ValueError: discard e.readSmart("book.txt",4,3)
+    expect ValueError: discard e.readSmart("book.txt#L0-4")
+    expect ValueError: discard e.readSmart("book.txt",101,101)
+    expect ValueError: discard e.readSmart("book.txt#L1-2",1,2)
+  test "non-contiguous edits and small-file fallback":
+    let e = engine()
+    let p = root / "changes.txt"
+    let original = readFile(root / "book.txt")
+    writeFile(p,original)
+    discard e.readSmart(p)
+    writeFile(p,original.replace("Line 23","NEW").replace("Line 73","NEW2"))
+    let changes = e.readSmart(p)
+    check "[DIFF]" in changes
+    check "-23: Line 23" in changes
+    check "+73: NEW2" in changes
+    check "Line 52" notin changes
+    check e.counts.diffs == 1
+    check diff("a","b") == "b"
+  test "dependency lookup and lockfile protection":
+    let e = engine()
+    check "[Shielded]" in e.readSmart("package-lock.json")
+    check "version: 1.2.3" in e.readSmart("package-lock.json",query="demo")
+    check "No matches" in e.readSmart("package-lock.json",query="missing")
+    check "packages" in e.readSmart("package-lock.json",force=true)
+  test "UTF-8, BOM and line endings":
+    writeFile(root / "vi.txt","\xEF\xBB\xBFĐây\r\nlà\r\nNim\r\n")
+    check "2: là" in engine().readSmart("vi.txt#L2")
+
+suite "Definitions, evidence and ranking":
+  when not defined(lyraPortable):
+    test "Nim AST handles grouped exports and quoted operators":
+      let code = "const\n  size* = 42\n  flag = false\nproc `[]`*(a: int, i: int): int = a\n"
+      check parseSymbols(code.splitLines, ".nim").mapIt(it.name) == @["size","flag","[]"]
+      check "broken" in outline("proc broken(x: int) =\n  if x >\n",".nim")
+  test "Nim multiline signatures, types, overloads and style-insensitive calls":
+    let syms = parseSymbols(source.splitLines,".nim")
+    check syms.mapIt(it.name) == @["Greeter","helloWorld","helloWorld","callIt"]
+    check syms[1].first == 5
+    check syms[1].last == 9
+    check "result = g.name" in symbolText(source,".nim","hello_world",1)
+    check "n + 1" notin symbolText(source,".nim","helloWorld",1)
+    check "n + 1" in engine().readSmart("src/hello.nim",symbol="helloWorld",occurrence=2)
+    check "fake" notin outline(source,".nim")
+    check "prefix" notin outline(source,".nim")
+  test "other source languages and balanced braces":
+    for (ext, name, text) in [
+        (".py","f","def f(n):\n  return n"),
+        (".rs","f","pub fn f() {\n let s = \"}\";\n}"),
+        (".go","Shade","func (p *Palette) Shade(slot uint8) string {\n  return p.tones[slot]\n}"),
+        (".ts","add","export const add = (a: number) => { return a+1 }"),
+        (".cpp","f","int f() {\n /* } */ return 1;\n}"),
+        (".kt","send","fun send() {}"),
+        (".java","verify","public boolean verify() { return true; }"),
+        (".rb","calc","def calc(x)\n  x + 1\nend"),
+        (".lua","add","local function add(n)\n  return n+1\nend"),
+        (".luau","Start","function Client:Start()\n  print('ok')\nend")]:
+      let decls = parseSymbols(text.splitLines,ext)
+      check decls.len == 1
+      if decls.len == 1:
+        check decls[0].name == name
+        check decls[0].last == text.splitLines.len
+  test "Python class and method boundaries":
+    let txt = engine().readSmart("lib.py",symbol="greet")
+    check "return 42" in txt
+    check "def run" notin txt
+    check "class A" notin txt
+  test "Rust match arms are not functions":
+    let code = "fn read() {\n  match x {\n    Err(e) => { report(e); }\n  }\n}"
+    check parseSymbols(code.splitLines,".rs").mapIt(it.name) == @["read"]
+  test "search ignores literals and comments but text search includes them":
+    let e = engine()
+    let refs = e.search("helloWorld")
+    check "hello_world(4)" in refs
+    check "fake" notin refs
+    check "not code" notin refs
+    check "fake" in e.search("helloWorld",references=false)
+    check "README.md" in e.search("helloWorld",references=false,sensitive=false)
+    check "[similar]" in e.findSymbol("helloWorlt")
+    check "No definition" in e.findSymbol("helloWorlt",exact=true)
+  test "context separates definitions and uses from the same scan":
+    let text = engine().traceContext("helloWorld",".",10)
+    let sections = text.split("Usage candidates")
+    require sections.len == 2
+    check "proc helloWorld" in sections[0]
+    check "proc helloWorld" notin sections[1]
+    check "hello_world(4)" in sections[1]
+  test "focus and hard byte budget":
+    let e = engine()
+    let m = e.repoMap(budget=48,focus = @["lib.py"])
+    check m.len <= 192
+    check m.splitLines[1] == "lib.py"
+    check "hello.nim" in e.repoMap("src")
+    check "lib.py" notin e.repoMap("src")
+  test "disk index survives restarts and invalidates same-length edits":
+    let p = root / "edit.nim"
+    writeFile(p,"proc first() = discard")
+    let a = engine(persist=true)
+    check "first" in a.findSymbol("first",exact=true)
+    let b = engine(persist=true)
+    discard b.findSymbol("first")
+    check b.counts.indexHits > 0
+    writeFile(p,"proc other() = discard")
+    check "edit.nim" in b.findSymbol("other",exact=true)
+    check "edit.nim" notin b.findSymbol("first",exact=true)
+    check b.prune("index",0) > 0
+
+suite "Terminal and settings":
+  test "log reduction retains diagnostics and nonzero exit":
+    let e = engine()
+    let log = "\e[32m[OK] passed\e[0m\n".repeat(60) & "Error: broken\n  src/test.nim(4,2)"
+    let short = e.filterOutput(log)
+    check short.len < log.len
+    check "Error: broken" in short
+    check "test.nim" in short
+    check "\e" notin short
+    check "[OK]" in e.filterOutput(log,failed=true)
+    expect ValueError: discard e.runSmart("echo no")
+    let run = engine(true).runSmart("echo tested")
+    check run.code == 0
+    check "tested" in run.output
+    when defined(windows):
+      check engine(true).runSmart("echo failure & exit /b 7").code == 7
+    else:
+      check engine(true).runSmart("echo failure && exit 7").code == 7
+  test "timeout returns 124":
+    when defined(windows):
+      let run = engine(true).runSmart("ping -n 5 127.0.0.1",timeout=1)
+    else:
+      let run = engine(true).runSmart("sleep 5",timeout=1)
+    check run.code == 124
+    check "timeout" in run.output
+  test "settings, counters and reversible managed section":
+    let e = engine()
+    let path = root / "AGENTS.md"
+    let original = "User instructions\r\nKeep these.\r\n"
+    writeFile(path,original)
+    e.w.rules(true)
+    e.w.rules(true)
+    check readFile(path).count("lyracore:begin") == 1
+    e.w.rules(false)
+    check readFile(path) == original
+    e.w.setCompact(false)
+    check not engine().w.compact
+    e.w.setCompact(true)
+    discard e.readSmart("lib.py")
+    e.saveStats()
+    check e.totals().reads > 0
+    check e.prune("stats",0) > 0
+
+suite "Token estimates":
+  test "estimate UTF-8 bytes including empty data, rounding and large totals":
+    check estimate("😊") == 1
+    check estimatedTokens(5) == 2
+    check estimatedTokens(high(int64)) == high(int64) div 4 + 1
+    let empty = Counts().comparison()
+    check empty.saved == 0 and empty.percentSaved == 0
+    check "Chưa có dữ liệu" in page(Counts(),"no calls")
+  test "project totals include larger responses and never claim negative savings":
+    let e = engine()
+    e.measure(40,"1234",reading)
+    e.measure(4,"12345678",logs)
+    let t = e.counts.comparison()
+    check (t.input,t.output,t.saved,t.extra) == (11'i64,3'i64,8'i64,0'i64)
+    check abs(t.percentSaved - 800.0/11.0) < 1e-6
+    let growth = compareSizes(0,9)
+    check growth.saved == 0 and growth.extra == 3 and growth.percentSaved == 0
+    check "Estimated tokens saved: 8" in e.counts.stats
+    check "Tăng 1 token" in page(Counts(inputBytes:4,outputBytes:8),"test")
+  test "legacy bytes survive alongside new categories without double counting":
+    let e = engine()
+    atomicWrite(e.project / "stats" / "past.json", """{"inputBytes":800,"outputBytes":120}""")
+    e.measure(200,"a".repeat(20),extraction)
+    e.saveStats()
+    let total = e.totals()
+    check total.comparison().saved == 215
+    check total.breakdown()[3].saved == 170
+    check total.breakdown()[1].saved == 45
+    check total.breakdown(true)[1].saved == 180
+    let data = total.status("test")
+    check data["tokens"]["saved"].getInt == 215
+    check data["tokensByAction"]["uncategorized"]["input"].getInt == 200
+    check data["tokensByAction"]["extract"]["output"].getInt == 5
+    check e.prune("stats",0) > 0
+  test "actual operations update only the matching counters":
+    let e = engine()
+    discard e.readSmart("book.txt",1,2)
+    discard e.invoke("outline_file",%*{"file_path":"src/hello.nim"})
+    discard e.filterOutput("test\n".repeat(20))
+    let c = e.counts
+    check c.readIn > 0 and c.extractIn == source.len and c.logIn > 0
+    check c.readIn + c.extractIn + c.logIn == c.inputBytes
+    check c.readOut + c.extractOut + c.logOut == c.outputBytes
+    check c.breakdown()[3].input == 0
+  test "dashboard escapes labels and presents consistent estimates":
+    let html = page(Counts(inputBytes:40000,outputBytes:4000,lastTool:"<script>"),"A&B")
+    check "9.000" in html and "90,0%" in html
+    check "&lt;script&gt;" in html and "A&amp;B" in html
+    check "<script>" notin html
+
+suite "Local dashboard":
+  test "renders metrics, denies other origins and cannot change settings":
+    proc request(path: string, verb = HttpGet, origin = ""): (HttpCode, string) =
+      let exe = getAppDir() / addFileExt("lyracore", ExeExt)
+      let p = startProcess(exe,args = ["ui","0","--once","--root",root],options={poDaemon})
+      defer: p.close()
+      let url = p.outputStream.readLine().splitWhitespace[1]
+      let client = newHttpClient(timeout=3000)
+      defer: client.close()
+      if origin.len > 0: client.headers["Origin"] = origin
+      let res = client.request(url & path,httpMethod=verb)
+      result = (res.code,res.body)
+      check p.waitForExit(6000) == 0
+    check "Theo dõi cục bộ" in request("")[1]
+    check "Token đã tiết kiệm" in request("")[1]
+    check "Byte đã tiết kiệm" in request("?unit=bytes")[1]
+    let json = parseJson(request("api/status")[1])
+    check json["project"].getStr == "project with spaces"
+    check json["version"].getStr == Version
+    check json["estimated"].getBool and json["bytesPerToken"].getInt == 4
+    check json["tokens"].hasKey("saved")
+    check request("other")[0] == Http404
+    check request("",HttpPost)[0] == Http405
+    check request("",origin="https://example.org")[0] == Http403
+
+suite "MCP protocol":
+  let e = engine()
+  test "only tool calls count as MCP use, with no argument logging":
+    let tracker = engine()
+    let previous = tracker.totals().mcpCalls
+    discard tracker.dispatch(%*{"jsonrpc":"2.0","id":10,"method":"tools/list"})
+    discard tracker.invoke("list_paths", %*{})
+    check tracker.totals().mcpCalls == previous
+    let good = tracker.dispatch(%*{"jsonrpc":"2.0","id":11,"method":"tools/call",
+      "params":{"name":"search_text","arguments":{"query":"PrivateQuery_4258"}}})
+    check not good["result"]["isError"].getBool
+    check tracker.counts.lastTool == "search_text"
+    for file in walkFiles(tracker.project / "stats" / "*.json"):
+      check "PrivateQuery_4258" notin readFile(file)
+    discard tracker.dispatch(%*{"jsonrpc":"2.0","id":12,"method":"tools/call",
+      "params":{"name":"read_view","arguments":{"file_path":"missing-file"}}})
+    check tracker.totals().mcpCalls == previous + 2
+    check tracker.counts.mcpErrors == 1
+    check tracker.counts.lastTool == "read_view"
+    check tracker.counts.lastMcpAt > 0
+  test "older counter data remains readable":
+    let tracker = engine()
+    let before = tracker.totals()
+    atomicWrite(tracker.project / "stats" / "older.json", """{"reads":17,"hits":9}""")
+    check tracker.totals().reads == before.reads + 17
+    check tracker.totals().hits == before.hits + 9
+    check tracker.totals().mcpCalls == before.mcpCalls
+  test "negotiation, notifications, malformed messages and recovery":
+    for version in Protocols:
+      let req = %*{"jsonrpc":"2.0","id":"client","method":"initialize","params":{"protocolVersion":version}}
+      let res = e.dispatch(req)
+      check res["result"]["protocolVersion"].getStr == version
+      check res["id"].getStr == "client"
+    check e.handle("""{"jsonrpc":"2.0","method":"notifications/initialized"}""") == ""
+    check parseJson(e.handle("{"))["error"]["code"].getInt == -32700
+    check e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"invalid"})["error"]["code"].getInt == -32601
+    check e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"ping"})["result"].kind == JObject
+  test "catalog only advertises permitted operations":
+    check publicCatalog(false).len == 11
+    check publicCatalog(true).len == 12
+    check publicCatalog(false).getElems.allIt(it["name"].getStr != "run_task")
+    for descriptor in publicCatalog(true):
+      check descriptor["inputSchema"]["properties"].kind == JObject
+  test "validation and operational failures":
+    for a in [%*{},%*{"file_path":"x","start_line": -1},%*{"file_path":false},
+              %*{"file_path":"x","bad":1}]:
+      expect ValueError: validate("read_view",a)
+    let res = e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+      "name":"run_task","arguments":{"command":"echo fail"}}})
+    check res["result"]["isError"].getBool
+  test "native resource addresses and prompt":
+    for uri in ["lyracore://stats","lyracore://config","lyracore://guide"]:
+      let res = e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":uri}})
+      check res["result"]["contents"][0]["text"].getStr.len > 0
+    let res = e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{
+      "name":"plan_change","arguments":{"task_description":"fix it"}}})
+    check "fix it" in res["result"]["messages"][0]["content"]["text"].getStr
+  test "real MCP process over stdio, including every tool":
+    let exe = getAppDir() / addFileExt("lyracore", ExeExt)
+    let server = startProcess(exe,args = ["mcp","--root",root,"--allow-run"],options={poDaemon})
+    defer: server.close()
+    let tx = server.inputStream
+    let rx = server.outputStream
+    proc rpc(action:string,params: JsonNode):JsonNode =
+      tx.writeLine($(%*{"jsonrpc":"2.0","id":42,"method":action,"params":params}))
+      tx.flush()
+      let line = rx.readLine()
+      if line.len == 0: raise newException(IOError,"Missing MCP reply")
+      let response = parseJson(line)
+      check response["id"].getInt == 42
+      check "error" notin response
+      response["result"]
+    check rpc("initialize",%*{"protocolVersion":"2025-11-25"})["serverInfo"]["name"].getStr == "lyracore"
+    tx.writeLine("""{"jsonrpc":"2.0","method":"notifications/initialized"}""")
+    let discovered = rpc("tools/list",%*{})["tools"]
+    check discovered.len == 12
+    for t in discovered:
+      let name = t["name"].getStr
+      let args = case name
+        of "read_view","outline_file": %*{"file_path":"lib.py"}
+        of "open_definition": %*{"file_path":"lib.py","symbol_name":"greet"}
+        of "locate_name","search_text": %*{"query":"greet"}
+        of "trace_name","symbol_context": %*{"symbol_name":"greet"}
+        of "run_task": %*{"command":"echo ready"}
+        of "condense_log": %*{"raw_output":"Error: test"}
+        else: %*{}
+      let res = rpc("tools/call",%*{"name":name,"arguments":args})
+      check res["content"][0]["text"].getStr.len > 0
+      check not res["isError"].getBool
+    tx.close()
+    check server.waitForExit(4000) == 0
+
+if temp.parentDir.normalizedPath == getTempDir().normalizedPath and temp.lastPathPart.startsWith("lyra-tests-"):
+  removeDir(temp)

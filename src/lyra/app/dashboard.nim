@@ -138,7 +138,9 @@ proc page*(c: Counts, project: string, asBytes = false): string =
 
 proc status*(c: Counts, name: string): JsonNode =
   let rows = c.breakdown()
-  %*{"project":name, "version":Version, "metrics":toJson(c),
+  var tools=newJObject()
+  for i in c.rankedTools(): tools[ToolNames[i]]=toJson(c.tools[i])
+  %*{"project":name, "version":Version, "metrics":toJson(c),"byTool":tools,
      "tokens":toJson(c.comparison()), "bytesPerToken":(if c.tokenSamples==0:BytesPerToken else:0),
      "tokenizer":(if c.tokenSamples>0:"o200k_base" else:"legacy"),"estimated":(c.tokenSamples==0), "tokensByAction":{"read":toJson(rows[0]),"extract":toJson(rows[1]),
      "log":toJson(rows[2]),"uncategorized":toJson(rows[3])}}

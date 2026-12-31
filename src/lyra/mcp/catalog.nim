@@ -17,9 +17,11 @@ type
     searchText = "search_text"
     symbolContext = "symbol_context"
     taskContext = "task_context"
+    batchContext = "batch_context"
   Operation* = object
     action*: Action
     args*: JsonNode
+    calls*:seq[Operation]
   Registry = array[Action,JsonNode]
 
 const CachedTools* = {Action.outlineFile, Action.openDefinition, Action.locateName,
@@ -70,27 +72,56 @@ proc descriptors(): Registry =
     {"file_path":file, "force_full":{"type":"boolean"}, "focus":flag("Keep diagnostics with context"), "raw_output":{"type":"string","maxLength":2097152},
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
     [])
-  register(Action.projectBrief,"Ranked files and symbols.",
-    {"root_path":root,"max_tokens":num(32,50000,"o200k_base text tokens"),
+  register(Action.projectBrief,"Project map or changes since last checkpoint.",
+    {"root_path":root,"changes_only":{"type":"boolean"},"max_tokens":num(32,50000,"o200k_base text tokens"),
     "focus_files":{"description":"Prioritize these paths",
       "maxItems":100,"type":"array","items":file}},[])
   register(Action.listPaths,"Project file tree.",
     {"root_path":root,"max_depth":num(0,32,"Subdirectory depth, default 4")},[])
-  register(Action.sessionMetrics,"Session statistics.",{},[])
+  register(Action.sessionMetrics,"Session counters by tool.",{"tools_only":{"type":"boolean"}},[])
   register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
-  register(Action.taskContext,"Rank relevant code for a task. Include identifiers or file keywords.",
-    {"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
+  register(Action.taskContext,"Relevant code. Optional local semantic ranking.",
+    {"semantic":{"type":"boolean"},"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
   register(Action.symbolContext,"Find definitions and uses. include_body adds a unique implementation.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit,"include_body":{"type":"boolean"}},["symbol_name"])
 
+  register(Action.batchContext,"2–6 code lookups in order. Shared max_tokens.",
+    {"calls":{"type":"array","minItems":2,"maxItems":6,"items":{"type":"object",
+      "properties":{"name":{"type":"string"},"arguments":{"type":"object"}},
+      "required":["name","arguments"],"additionalProperties":false}},
+      "max_tokens":num(384,4096,"")},["calls"])
+
 let registry = descriptors()
 
+proc wireCatalog(shell:bool):JsonNode =
+  # Keep exhaustive validation in prepare. Advertise the type and the limits
+  # the caller needs for planning, without duplicating internal size guards.
+  result=newJArray()
+  for action,desc in registry:
+    if not shell and action==Action.runTask: continue
+    let spec=desc.copy()
+    let schema=spec["inputSchema"]
+    if schema["required"].len==0: schema.delete("required")
+    if action!=Action.runTask: spec.delete("annotations")
+    for key,field in schema["properties"]:
+      if key=="calls": continue
+      if key notin ["ranges","force_full","focus","timeout"] and "description" in field:
+        field.delete("description")
+      if field{"type"}.getStr=="string":
+        for k in ["minLength","maxLength"]:
+          if k in field: field.delete(k)
+      if key in ["start_line","end_line","occurrence"]:
+        field.delete("maximum")
+        field.delete("minimum")
+      if key=="focus_files": field["items"]= %*{"type":"string"}
+    result.add spec
+
+let catalogs=[wireCatalog(false),wireCatalog(true)]
+
 proc publicCatalog*(shell: bool): JsonNode =
-  result = newJArray()
-  for action, spec in registry:
-    if shell or action != Action.runTask: result.add spec
+  catalogs[ord(shell)].copy()
 
 proc prepare*(name: string, args: JsonNode): Operation =
   let action = parseEnum[Action](name)
@@ -101,10 +132,24 @@ proc prepare*(name: string, args: JsonNode): Operation =
     fail("Choose file_path or raw_output")
   for key in schema["required"]:
     if key.getStr notin args or args[key.getStr].kind == JNull: fail("Missing " & key.getStr)
+  var calls:seq[Operation]
   for key,v in args:
     let spec = schema{"properties",key}
     if spec == nil: fail("Unexpected argument: " & key)
     if v.kind == JNull: fail("Invalid null: " & key)
+    if action==Action.batchContext and key=="calls":
+      if v.kind!=JArray or v.len notin 2..6: fail("Expected 2–6 code lookups")
+      for item in v:
+        if item.kind!=JObject or item.len!=2: fail("Expected name and arguments")
+        let target=item{"name"}.getStr
+        let child=item{"arguments"}
+        if target notin ["read_view","open_definition","locate_name","trace_name","project_brief",
+            "list_paths","search_text","symbol_context","task_context","outline_file"]:
+          fail("Expected a code lookup")
+        if child==nil or child.kind!=JObject or child{"force_full"}.getBool or child{"changes_only"}.getBool:
+          fail("Run full reads and checkpoint updates separately")
+        calls.add prepare(target,child)
+      continue
     let valid = case spec["type"].getStr
       of "string": v.kind == JString and v.getStr.len in spec{"minLength"}.getInt(0)..spec{"maxLength"}.getInt(4096) and
         ("enum" notin spec or spec["enum"].getElems.anyIt(it == v))
@@ -115,6 +160,9 @@ proc prepare*(name: string, args: JsonNode): Operation =
       else: false
     if not valid: fail("Invalid " & key)
 
-  result = Operation(action:action,args:args)
+  if action==Action.projectBrief and args{"changes_only"}.getBool and
+      (args{"root_path"}.getStr(".")!="." or "focus_files" in args):
+    fail("Changes apply to the whole project")
+  result = Operation(action:action,args:args,calls:calls)
 
 proc validate*(name: string, args: JsonNode) = discard prepare(name,args)

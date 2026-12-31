@@ -110,7 +110,11 @@ proc command(id:Action) =
       app.prefs.folders.delete(i)
       app.persist()
       discard app.checkFolders()
-  of breakdownTab..monthPeriod:
+  of moreTools:
+    let count=app.visibleStats().rankedTools.len
+    app.toolPage=(app.toolPage+1) mod max(1,(count+3) div 4)
+  of breakdownTab..toolPeriod:
+    app.toolPage=0
     app.period=ord(id)-ord(breakdownTab)
     app.animAt=GetTickCount64()
     app.oldNav=ord(app.view)
@@ -121,7 +125,7 @@ proc command(id:Action) =
   of hookSwitch:
     if not app.active or app.selected notin {codex,cursor,claudeCode}: return
     let enable=not app.hooked[ord(app.selected)]
-    let msg=if enable:tr("Wrap simple build and test commands in lyracore run? This adds a project hook. Review any permission prompts in the client.","Dùng lyracore run cho lệnh build và test đơn giản? Thao tác này thêm hook cho dự án. Hãy kiểm tra yêu cầu cấp quyền trong ứng dụng.")
+    let msg=if enable:tr("Filter simple builds, tests and read-only Git reports with lyracore run? This adds a project hook. Review any permission prompts in the client.","Dùng lyracore run để lọc build, test và báo cáo Git chỉ đọc? Thao tác này thêm hook cho dự án. Hãy kiểm tra yêu cầu cấp quyền trong ứng dụng.")
             else:tr("Remove the project build hook?","Gỡ hook lọc log của dự án?")
     if alert(msg & "\n\n" & app.selected.hookPath(app.current),true):
       app.selected.configureHook(app.current,cli(),enable)
@@ -149,6 +153,7 @@ proc command(id:Action) =
     vietnamese=app.prefs.useVietnamese
     app.mark(tr("Language set to English","Đã chọn tiếng Việt"))
   of scopeAll,scopeNow:
+    app.toolPage=0
     app.sinceOpen=id==scopeNow
     app.animAt=GetTickCount64()
     app.oldNav=ord(app.view)
@@ -177,7 +182,7 @@ proc command(id:Action) =
     app.selected=Client(ord(id)-ord(client0))
     app.linked=app.wired()
   of hideWindow: hide()
-  of motionSwitch,traySwitch,loginSwitch,compactSwitch,statsSwitch,memorySwitch:
+  of motionSwitch,traySwitch,loginSwitch,compactSwitch,statsSwitch,memorySwitch,semanticSwitch:
     case id
     of motionSwitch:
       app.prefs.reduceMotion=not app.prefs.reduceMotion
@@ -238,8 +243,8 @@ proc command(id:Action) =
       try: app.install(remove)
       finally: SetCursor(LoadCursorW(nil,cast[H](32512)))
       if not remove and app.selected in FilterClients and not app.hooked[ord(app.selected)]:
-        if alert(tr("Also filter simple builds and tests for this project? Review the hook in your AI app.",
-                    "Tự lọc log build và test đơn giản cho dự án này? Hãy xem lại hook trong ứng dụng AI.") &
+        if alert(tr("Filter builds, tests and read-only Git reports for this project? Review the hook in your AI app.",
+                    "Tự lọc log build, test và báo cáo Git chỉ đọc cho dự án này? Hãy xem lại hook trong ứng dụng AI.") &
                   "\n\n" & app.selected.hookPath(app.current),true):
           app.selected.configureHook(app.current,cli(),true)
           app.checkClients()
@@ -420,6 +425,7 @@ proc run() =
         app.period=1
         app.online[0]=true
         for i in 0..23: app.data.hours[i]=int64((i*739+153) mod 1618)
+      if "--tools" in args: app.period=4
       discard app.checkFolders()
       for v in View:
         app.view=v

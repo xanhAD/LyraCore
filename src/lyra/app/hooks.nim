@@ -91,12 +91,28 @@ proc buildCommand(cmd:string):bool =
   if words.len==0: return false
   let sub=if words.len>=2: words[1] else:""
   case words[0]
+  of "git":
+    # Only predictable, read-only reports. Never wrap patches, output
+    # redirection, external diff commands or write operations.
+    if sub notin ["status","diff","log"]: return false
+    for i in 2..<words.len:
+      let flag=words[i]
+      if flag in ["--short","-s","-b","--branch","--staged","--cached","--stat",
+                  "--name-only","--name-status","--oneline","--no-color","--no-patch",
+                  "--no-merges","--no-decorate","--compact-summary"]: continue
+      if sub=="log" and flag.len in 2..5 and flag[0]=='-' and flag[1..^1].allCharsInSet(Digits): continue
+      return false
+    true
+  of "cmake": sub=="--build"
+  of "ctest": true
+  of "mvn","gradle","gradlew": sub in ["compile","build","test","check","verify"]
+  of "ruff": sub=="check"
   of "nimble": sub in ["test","build","check"] or
     (sub=="-y" and words.len>=3 and words[2] in ["test","build","check"])
   of "nim": sub in ["check","c","cpp","js"]
   of "cargo": sub in ["test","check","build","clippy"]
-  of "npm","pnpm","yarn": sub in ["test","build"] or
-    (sub=="run" and words.len>=3 and words[2] in ["test","build","lint"])
+  of "npm","pnpm","yarn": sub in ["test","build","lint","typecheck"] or
+    (sub=="run" and words.len>=3 and words[2] in ["test","build","lint","typecheck"])
   of "go","dotnet": sub in ["test","build"]
   of "pytest": true
   of "python","python3": sub=="-m" and words.len>=3 and words[2] in ["pytest","unittest"]

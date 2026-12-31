@@ -26,6 +26,9 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   status | stats              Inspect settings or accumulated local counters
   web [port]                  Replace the local dashboard on this port (default 4242)
   ui [port]                   Same dashboard with a free port by default
+  changes                     Show project changes since the last complete checkpoint
+  semantic [on|off]           Rank task matches using local project vocabulary
+  stats --tools               Rank MCP tools by reply tokens
   memory [on|off]             Reuse the project symbol index between local sessions
   cache-prune [limit] [days]  Prune the optional persistent index
   clean [--stats|--cache]     Clear project counters or index (default both)
@@ -177,7 +180,18 @@ proc main() =
     echo run.output
     quit(run.code)
   of "status": echo pretty(w.config)
-  of "stats": echo e.totals().stats
+  of "stats":
+    if inputs.len==2 and arg(1)=="--tools": echo e.totals().toolStats()
+    else: echo e.totals().stats
+  of "changes": call("project_brief",%*{"changes_only":true,"force_full":true})
+  of "semantic":
+    if inputs.len>2 or (inputs.len==2 and arg(1) notin ["on","off"]): fail("Usage: lyracore semantic [on|off]")
+    if inputs.len==2:
+      var ctrl=e.readControls()
+      ctrl.semantic=arg(1)=="on"
+      e.setControls(ctrl)
+      discard e.syncControls()
+    echo "Local semantic ranking: ",(if e.controls.semantic:"on" else:"off")
   of "memory":
     if inputs.len>2 or (inputs.len==2 and arg(1) notin ["on","off"]): fail("Usage: lyracore memory [on|off]")
     if inputs.len==2: e.remember(arg(1)=="on")

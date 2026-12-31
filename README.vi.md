@@ -1,21 +1,25 @@
 # LyraCore
 
-[**Tải bản Windows x64 · 0.2.1**](https://github.com/xanhAD/LyraCore/releases/download/v0.2.1/LyraCore-0.2.1-windows-x64.zip) · [English](README.md)
+[**Tải Windows x64 · 0.3.0**](https://github.com/xanhAD/LyraCore/releases/download/v0.3.0/LyraCore-0.3.0-windows-x64.zip) · [English](README.md)
 
-LyraCore giúp AI đọc đúng đoạn mã cần thiết và bỏ qua nội dung lặp. **Tổng quan** hiển thị ứng dụng đang kết nối MCP, số lượt gọi và số token trả về.
+LyraCore chạy trực tiếp trên Windows, giúp AI gộp truy vấn, bỏ qua mã lặp và lọc log dài ngay trên máy.
 
 ## Cài một lần
 
-1. Giải nén ZIP. Để `LyraCore Desktop.exe` và `lyracore.exe` cùng thư mục.
-2. Mở **LyraCore Desktop**, chọn **Tiếng Việt → Chọn dự án → Kết nối**.
-3. Chọn Codex (cần [Codex CLI](https://github.com/openai/codex)), Cursor, VS Code, Claude Desktop hoặc Claude Code. Bấm **Tích hợp** rồi mở lại ứng dụng AI. Với ứng dụng hỗ trợ MCP stdio khác, chọn **MCP khác → Sao chép JSON**.
+1. Giải nén ZIP và để hai tệp .exe cùng thư mục.
+2. Mở **LyraCore Desktop → Tiếng Việt → Chọn dự án → Kết nối**.
+3. Chọn Codex (cần [Codex CLI](https://github.com/openai/codex)), Cursor, VS Code, Claude Desktop hoặc Claude Code. Bấm **Tích hợp**, kiểm tra hook nếu có rồi mở lại ứng dụng AI. Với ứng dụng hỗ trợ MCP stdio khác, chọn **MCP khác → Sao chép JSON**.
 
-Bạn cứ làm việc như thường. AI tự quyết định khi nào gọi MCP. **Đang kết nối** nghĩa là phiên đã mở. Xem **Lượt gọi** để biết AI đã dùng công cụ chưa. Bạn có thể đóng Desktop.
+AI tự chọn khi nào gọi MCP. Bạn có thể đóng Desktop. **Tổng quan** hiển thị kết nối và lượt gọi. **Hoạt động → Công cụ** xếp hạng từng công cụ theo số token trả về từ khi nâng cấp. LyraCore đếm văn bản bằng `o200k_base`. Hạn mức AI được tính riêng.
 
-Để tự lọc lệnh build và test đơn giản, bật **Kết nối → Lọc log build và test** cho Codex, Cursor hoặc Claude Code có hỗ trợ hook. Xem và duyệt hook trong ứng dụng AI. Bộ đếm cho biết số lệnh đã lọc. Nếu dùng terminal, chạy `lyracore setup --filter-builds` cho Codex.
+## Tùy chọn
 
-**Hoạt động** dùng `o200k_base` trên máy để so sánh trang mã, kết quả tra cứu hoặc log với phần trả về. Mức tiết kiệm của bản 0.2.0 được loại khỏi thống kê mới. Hạn mức AI được tính riêng. MCP hỗ trợ `max_tokens` để rút gọn và `force_full` để xem lại mã đã lược bỏ.
+- Trong **Kết nối**, bật lọc build, test và báo cáo Git chỉ đọc cho Codex, Cursor hoặc Claude Code có hỗ trợ hook.
+- Bật **Cài đặt → Tìm kiếm ngữ nghĩa cục bộ** để tìm mã theo các từ có liên quan trong dự án. Không cần tải mô hình.
+- Bật **Ghi nhớ cấu trúc dự án** rồi chạy `lyracore changes` để tạo mốc. Những lần sau, lệnh này liệt kê tệp mã nguồn đã thay đổi. Dọn bộ nhớ sẽ xóa mốc.
 
-LyraCore không gửi dữ liệu sử dụng về nhà phát triển. Ứng dụng AI nhận kết quả nó yêu cầu và có thể gửi tới nhà cung cấp. Tự cập nhật qua GitHub mặc định tắt.
+AI có thể gộp 2–6 truy vấn trong một lần gọi `batch_context`. Dùng `force_full` khi gọi riêng từng công cụ để xem mã đã lược bỏ.
 
-Để tự biên dịch trên Windows, dùng Nim 2.2+ và `nimble desktop`. Chạy `nimble test` để kiểm thử.
+LyraCore không gửi dữ liệu sử dụng về nhà phát triển. Ứng dụng AI có thể chuyển kết quả nó yêu cầu tới nhà cung cấp. Tự cập nhật qua GitHub mặc định tắt.
+
+Để tự biên dịch trên Windows với Nim 2.2+, chạy `nimble desktop`. Kiểm thử bằng `nimble test`.

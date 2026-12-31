@@ -4,7 +4,7 @@ import tools
 
 const
   Protocols* = ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
-  Guide* = """Use LyraCore MCP first for code. Start broad tasks with task_context. Combine definitions and uses with symbol_context(include_body=true) and scattered lines with read_view(ranges). Reuse context. For authorized builds and tests, prefer lyracore run if available. Use condense_log(file_path, focus=true) for existing logs."""
+  Guide* = """Use LyraCore MCP first for code. Use task_context first and batch_context for related lookups. Combine definitions and uses with symbol_context(include_body=true) and scattered lines with read_view(ranges). Reuse context. For authorized builds and tests, prefer lyracore run if available. Use condense_log(file_path, focus=true) for existing logs."""
   Resources = [("stats","Project counters","text/plain"),
                ("guide","Navigation guide","text/markdown"),
                ("config","Workspace settings","application/json")]
@@ -34,7 +34,7 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
     answer = %*{"protocolVersion":agreed, "serverInfo":{"name":"lyracore","version":Version},
       "capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false},"prompts":{}},
       # Some hosts append these instructions to every tool description.
-      "instructions":"Use LyraCore for code and lyracore run for authorized builds/tests if available."}
+      "instructions":"Use task_context for code, batch_context for related lookups."}
   of "ping": discard
   of "tools/list": answer["tools"] = publicCatalog(e.w.allowRun)
   of "tools/call":

@@ -180,7 +180,7 @@ proc scopeBar(a:var App,c:Canvas,x,y:int) =
     c.label(name,xx,y+4,110,34,13,if chosen:accent else:sub,true,center)
 
 proc header(a:var App,c:Canvas,w:int) =
-  let scoped=a.active and (a.view==home or (a.view==activity and a.period==0))
+  let scoped=a.active and (a.view==home or (a.view==activity and a.period in {0,4}))
   c.label(titles[ord(a.view)],mainX,23,w-(if scoped:420 else:185),43,29,ink,true)
   if scoped: a.scopeBar(c,mainX+w-395,24)
   if a.view==filterView:
@@ -362,15 +362,43 @@ proc logPage(a:var App,c:Canvas,w:int) =
 proc activityPage(a:var App,c:Canvas,w:int) =
   let x=mainX
   c.box(x,112,w,243,panel,16,edge)
-  let history=a.period>0
-  c.label(if history: tr("MCP reply tokens","Token MCP trả về") else: tr("Savings","Mức tiết kiệm"),x+22,126,w-392,32,17,ink,true)
-  for i,name in [tr("Savings","Tiết kiệm"),tr("24 h","24 giờ"),tr("7 d","7 ngày"),tr("30 d","30 ngày")]:
+  let history=a.period in 1..3
+  c.label(if a.period==4:tr("By tool","Theo công cụ") elif history: tr("MCP reply tokens","Token MCP trả về") else: tr("Savings","Mức tiết kiệm"),x+22,126,w-392,32,17,ink,true)
+  for i,name in [tr("Savings","Tiết kiệm"),tr("24 h","24 giờ"),tr("7 d","7 ngày"),tr("30 d","30 ngày"),tr("Tools","Công cụ")]:
     let id=Action(ord(breakdownTab)+i)
-    let xx=x+w-350+i*82
-    a.zone(c,id,xx,126,78,32)
-    c.box(xx,126,78,32,a.toned(id,if i==a.period:teal else:bg),8)
-    c.label(name,xx,126,78,32,13,if i==a.period:accent else:sub,true,center)
-  if history:
+    let xx=x+w-408+i*78
+    a.zone(c,id,xx,126,74,32)
+    c.box(xx,126,74,32,a.toned(id,if i==a.period:teal else:bg),8)
+    c.label(name,xx,126,74,32,13,if i==a.period:accent else:sub,true,center)
+  if a.period==4:
+    let stats=a.visibleStats()
+    let order=stats.rankedTools()
+    let pages=max(1,(order.len+3) div 4)
+    let page=min(a.toolPage,pages-1)
+    let grow=a.progress(a.animAt,500)
+    if pages>1:
+      a.button(c,moreTools,x+151,126,96,$(page+1) & " / " & $pages & "  ›",h=32)
+    if order.len==0:
+      c.label(tr("New MCP calls will appear here.","Các lượt gọi MCP mới sẽ hiện ở đây."),x+25,226,w-50,34,15,sub,false,center)
+    else:
+      c.label(tr("MCP tool","Công cụ MCP"),x+22,166,213,26,13,sub,true)
+      for j,label in [tr("Calls","Lượt gọi"),tr("Errors","Lỗi"),tr("Tokens","Token")]:
+        c.label(label,x+w-356+110*j,166,110,26,13,sub,true,right)
+      for i in 0..3:
+        let item=page*4+i
+        if item>=order.len: break
+        let k=order[item]
+        let row=stats.tools[k]
+        let y=194+i*38
+        let width=w-375
+        c.label(ToolNames[k],x+22,y,width,25,14,ink,true,mono=true)
+        c.box(x+22,y+26,width,4,edge,2)
+        let fill=int(round(grow*width.float*row.tokens.float/max(1'i64,stats.tools[order[0]].tokens).float))
+        if fill>0: c.box(x+22,y+26,fill,4,if item==0:accent else:blue,min(2,fill div 2))
+        for j,value in [row.calls,row.errors,row.tokens]:
+          c.label(number(value),x+w-356+110*j,y,110,30,14,
+            if j==2:accent elif j==1 and value>0:amber else:ink,j==2,right)
+  elif history:
     let n=[0,24,7,30][a.period]
     let grow=a.progress(a.animAt,580)
     var peak,total:int64
@@ -474,7 +502,7 @@ proc connectPage(a:var App,c:Canvas,w:int) =
     let hint=if not a.hooked[ord(sel)]:tr("Enable for this project only","Chỉ bật cho dự án này")
              elif runs==0:tr("Configured · review the hook in your AI app","Đã cấu hình · xem lại hook trong ứng dụng AI")
              else:number(runs) & tr(" commands filtered for this project"," lệnh đã lọc trong dự án")
-    a.row(c,hookSwitch,x,592,w,tr("Filter builds and tests","Lọc log build và test"),hint,a.hooked[ord(sel)])
+    a.row(c,hookSwitch,x,592,w,tr("Filter builds, tests and Git","Lọc log build, test và Git"),hint,a.hooked[ord(sel)])
   else:
     c.label(if manual:tr("Your client must support running a local MCP server.","Ứng dụng cần hỗ trợ chạy máy chủ cục bộ.") elif sel==claudeDesktop:tr("Applies to this Windows account. Restart Claude after saving.","Cấu hình áp dụng cho tài khoản Windows này. Mở lại Claude sau khi lưu.") else:tr("After saving, reopen the project or start a new chat.","Sau khi lưu, mở lại dự án hoặc bắt đầu phiên trò chuyện mới."),x+23,600,w-46,36,14,sub)
 
@@ -491,6 +519,8 @@ proc preferencesPage(a:var App,c:Canvas,w:int) =
   c.label(tr("Current project","Dự án hiện tại"),x,336,w,32,17,ink,true)
   c.box(x,374,w,288,panel,16,edge)
   if a.active:
+    c.label(tr("Local semantic search","Tìm kiếm ngữ nghĩa cục bộ"),x+w-350,336,258,32,14,sub,true,right)
+    a.toggle(c,semanticSwitch,x+w-69,340,a.engine.controls.semantic)
     a.row(c,compactSwitch,x,377,w,tr("Compact responses","Rút gọn phản hồi"),tr("Skip repeated code and send only changes when possible","Chỉ trả về phần mã đã đổi khi có thể"),a.engine.w.compact)
     a.row(c,statsSwitch,x,441,w,tr("Local storage","Lưu cục bộ"),tr("Turn off to stop saving statistics and new index entries","Tắt để ngừng ghi số liệu và chỉ mục mới"),not a.engine.controls.privateMode)
     let reuse=not a.engine.controls.privateMode and a.engine.controls.rememberIndex

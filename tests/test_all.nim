@@ -381,7 +381,7 @@ suite "Project memory":
     changed.remember(false)
     check not session().remembers
     check alreadyOpen.syncControls() and not alreadyOpen.remembers
-    check changed.prune("index",0)==2
+    check changed.prune("index",0)==3 # two index entries and the project checkpoint
   test "index stays off in private mode, including explicit persistence":
     let stateDir=temp / "memory-private"
     let e=newEngine(newWorkspace(root,false,true,stateDir))
@@ -663,7 +663,7 @@ suite "Local token counts, project hooks and MCP activity":
       check input["timeout"].getInt==5000
       request["tool_input"]=input
       check c.rewriteBuild(request,exe).len==0
-      for cmd in ["git status","nimble test && echo foo","npm test > a.txt","cargo test | more","nimble test\nexit"]:
+      for cmd in ["git push","git diff --output=out.txt","git clean -fd","nimble test && echo foo","npm test > a.txt","cargo test | more","nimble test\nexit"]:
         request["tool_input"]["command"]= %cmd
         check c.rewriteBuild(request,exe).len==0
       request["tool_input"]= %*{"command":"npm test","sandbox_permissions":"require_escalated"}
@@ -835,6 +835,166 @@ suite "Comparable payloads and shared response budgets":
     check d.total.comparison().saved==1 and d.total.inputBytes==11
     check d.apps[0].mcpCalls==6 and d.apps[0].mcpTokens==93
     check d.total.tokenSamples==1
+
+suite "Local ranking, navigation and per-tool accounting":
+  test "semantic retrieval learns a shared concept without a literal name match":
+    let dir=temp / "semantic"
+    createDir(dir)
+    writeFile(dir / "one.nim","proc checkout() =\n  discard invoiceLedger()\n")
+    writeFile(dir / "two.nim","proc reconcile() =\n  discard invoiceLedger()\n")
+    writeFile(dir / "three.nim","proc authenticate() =\n  discard sessionCookie()\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    check "reconcile" notin e.taskContext("checkout",".",4)
+    let ranked=e.taskContext("checkout",".",4,semantic=true)
+    check "checkout" in ranked and "reconcile" in ranked and "authenticate" notin ranked
+    check "authenticate" in e.taskContext("đăng nhập",".",4,semantic=true)
+    e.setControls(Controls(semantic:true))
+    discard e.syncControls()
+    check "reconcile" in e.invoke("task_context",%*{"query":"checkout"}).text
+    check "reconcile" notin e.invoke("task_context",%*{"query":"checkout","semantic":false,"force_full":true}).text
+    writeFile(dir / "two.nim","proc reconcile() = discard\n")
+    check "reconcile" notin e.taskContext("checkout",".",4,semantic=true)
+    check not dirExists(e.project / "index")
+
+  test "project checkpoints persist adds, same-size edits and removals across sessions":
+    let dir=temp / "checkpoint"
+    createDir(dir)
+    proc project():Engine=newEngine(newWorkspace(dir,false,false,cache))
+    let first=project()
+    expect ValueError: discard first.projectChanges()
+    writeFile(dir / "one.nim","proc oldName() = discard\n")
+    writeFile(dir / "gone.nim","proc oldFile() = discard\n")
+    first.remember(true)
+    discard first.repoMap()
+    let path=first.project / "index" / "structure.json"
+    check fileExists(path)
+    let snapshot=readFile(path)
+    check "discard" notin snapshot
+    writeFile(dir / "one.nim","proc newName() = discard\n")
+    removeFile(dir / "gone.nim")
+    writeFile(dir / "fresh.nim","proc welcome() = discard\n")
+    let partial=project()
+    partial.w.maxFiles=1
+    check "Incomplete" in partial.projectChanges()
+    check snapshot==readFile(path)
+    let message=project().invoke("project_brief",%*{"changes_only":true}).text
+    check "+ fresh.nim" in message and "~ one.nim" in message and "- gone.nim" in message and "newName" in message
+    check project().projectChanges()=="No source changes."
+    let e=project()
+    e.setControls(Controls(privateMode:true,rememberIndex:true))
+    discard e.syncControls()
+    expect ValueError: discard e.projectChanges()
+    discard e.prune("index",0)
+    check not fileExists(path)
+
+  test "checkpoint previews and ignored files cannot advance the snapshot":
+    let dir=temp / "partial-delta"
+    createDir(dir)
+    let e=newEngine(newWorkspace(dir,false,true,cache))
+    discard e.projectChanges()
+    for i in 1..12: writeFile(dir / ("entry" & $i & ".nim"),"proc testNode() = discard\n")
+    writeFile(dir / ".env","ignored value")
+    let preview=e.projectChanges(48)
+    check "unchanged" in preview and tokenCount(preview)<=48
+    let all=e.projectChanges(0)
+    check "+12" in all and ".env" notin all
+    check e.projectChanges()=="No source changes."
+
+  test "batch validates the entire request before the first read":
+    let e=engine(true)
+    let a= %*{"name":"read_view","arguments":{"file_path":"book.txt"}}
+    for bad in [%*{"name":"run_task","arguments":{"command":"echo no"}},
+                %*{"name":"batch_context","arguments":{}},
+                %*{"name":"read_view","arguments":{"file_path":"book.txt","force_full":true}},
+                %*{"name":"project_brief","arguments":{"changes_only":true}},
+                %*{"name":"search_text","arguments":{}},%*{"name":"task_context","arguments":[]},%*{}]:
+      expect ValueError: discard e.invoke("batch_context",%*{"calls":[a,bad]})
+    expect ValueError: discard e.invoke("batch_context",%*{"calls":[a]})
+    expect ValueError: discard e.invoke("batch_context",%*{"calls":[a,a,a,a,a,a,a]})
+    check e.counts.reads==0
+
+  test "ordered batches respect a shared cap, item errors and exact transport totals":
+    let e=engine()
+    let a= %*{"name":"read_view","arguments":{"file_path":"book.txt"}}
+    let b= %*{"name":"search_text","arguments":{"query":"helloWorld"}}
+    let missing= %*{"name":"read_view","arguments":{"file_path":"nothing-here.txt"}}
+    let args= %*{"max_tokens":384,"calls":[a,b,a,missing,b,a]}
+    let reply=e.invoke("batch_context",args)
+    check reply.failed and "Error:" in reply.text and "[6]" in reply.text
+    check tokenCount(reply.text)<=384 and validateUtf8(reply.text) == -1
+    check e.counts.comparison().output==tokenCount(reply.text)
+    check e.counts.outputBytes==reply.text.len
+    let success=engine().invoke("batch_context",%*{"calls":[a,b]})
+    check not success.failed and "[1]" in success.text and "[2]" in success.text
+    let privateEngine=engine()
+    privateEngine.controls.privateMode=true
+    let hidden=privateEngine.invoke("batch_context",%*{"calls":[a,b]})
+    check privateEngine.counts.outputBytes==hidden.text.len and privateEngine.counts.tokenSamples==0
+
+  test "schema slimming keeps names and types, full validation stays server side":
+    let advertised=publicCatalog(true)
+    check advertised.len==ToolNames.len
+    for i,desc in advertised.getElems:
+      check desc["name"].getStr==ToolNames[i]
+    expect ValueError: validate("read_view",%*{"file_path":""})
+    expect ValueError: validate("task_context",%*{"query":"test","semantic":"true"})
+    expect ValueError: validate("project_brief",%*{"changes_only":true,"root_path":"nested"})
+    check tokenCount($publicCatalog(false))<1450
+
+  test "dense matches retain locations without falsely marking hidden lines":
+    let p=root / "dense.nim"
+    writeFile(p,toSeq(1..12).mapIt("discard exDetails(" & $it & ", \"several details unique to this particular call\")").join("\n"))
+    let e=engine()
+    let args= %*{"query":"exDetails"}
+    let first=e.invoke("search_text",args).text
+    check "more lines: 4,5" in first and "force_full" in first
+    check "exDetails(12" in e.readSmart(p,12,12)
+    args["force_full"]= %true
+    check "exDetails(12" in e.invoke("search_text",args).text
+    removeFile(p)
+
+  test "per-tool totals, hour boundaries and recent deltas are independent":
+    let e=newEngine(newWorkspace(root,false,false,temp / "tool-stats"))
+    e.startBucket()
+    e.noteMcpCall("read_view",false,70,17)
+    let base=e.counts
+    e.noteMcpCall("read_view",true,10,3)
+    e.bucket-=1
+    e.startBucket()
+    e.noteMcpCall("search_text",false,150,60)
+    let c=e.totals()
+    check c.tools[0].calls==2 and c.tools[0].errors==1 and c.tools[0].tokens==20
+    check c.since(base).tools[0].tokens==3
+    check ToolNames[c.rankedTools()[0]]=="search_text"
+    check status(c,"sample")["byTool"]["search_text"]["tokens"].getInt==60
+    check "read_view 2 1 20" in e.invoke("session_metrics",%*{"tools_only":true}).text
+    check c.mcpTokens==80
+    e.controls.privateMode=true
+    e.noteMcpCall("read_view",false,10,5)
+    check e.totals().tools[0].tokens==20
+
+  test "Git summaries preserve conflicts, changed lines and patches on demand":
+    let statusLog="On branch test\n\nChanges not staged for commit:\n  (use \"git add ...\")\n\tboth modified:  core.nim\n"
+    let patch="diff --git a/app.nim b/app.nim\nindex abc..def 100644\n--- a/app.nim\n+++ b/app.nim\n@@ -1 +1 @@\n-old\n+new\n"
+    let brief=summarizeLog(patch,"git")
+    check brief.len<patch.len and "@@ -1" in brief and "-old\n+new" in brief
+    check "both modified:  core.nim" in summarizeLog(statusLog,"git")
+    check "git add" notin summarizeLog(statusLog,"git")
+    check summarizeLog(patch,"git",compact=false)==patch
+    check summarizeLog(patch,"git",failed=true)==patch
+
+  test "hook supports only simple Git reports and more build tools":
+    let exe=getAppDir() / "lyracore.exe"
+    for cmd in ["git status","git diff --staged","git log --oneline -5","cmake --build build","go test ./...","gradle check","ruff check"]:
+      check clients.codex.rewriteBuild(%*{"tool_name":"Bash","tool_input":{"command":cmd}},exe).len>0
+    for cmd in ["git log --output=foo","git diff --ext-diff","git add .","git status --porcelain","git diff | more","git commit","git reset --hard"]:
+      check clients.codex.rewriteBuild(%*{"tool_name":"Bash","tool_input":{"command":cmd}},exe).len==0
+
+  test "timestamps and build progress collapse while diagnostics stay visible":
+    let raw="[12:00:01] running task\n[12:00:02] running task\n[12:00:03] running task\n[12:00:04] running task\n"
+    check "repeated 3 times" in summarizeLog(raw)
+    let log="=== RUN   Demo\n--- PASS: Demo (0.23s)\n".repeat(40) & "Error: unexpected output at step 85\n"
+    check "40 passed" in summarizeLog(log) and "step 85" in summarizeLog(log)
 
 suite "Local dashboard":
   test "relaunch reclaims the same port for a different project with an open client":
@@ -1042,8 +1202,8 @@ suite "MCP protocol":
     check e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"invalid"})["error"]["code"].getInt == -32601
     check e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"ping"})["result"].kind == JObject
   test "catalog only advertises permitted operations":
-    check publicCatalog(false).len == 12
-    check publicCatalog(true).len == 13
+    check publicCatalog(false).len == 13
+    check publicCatalog(true).len == 14
     check publicCatalog(false).getElems.allIt(it["name"].getStr != "run_task")
     for descriptor in publicCatalog(true):
       check descriptor["inputSchema"]["properties"].kind == JObject
@@ -1082,7 +1242,7 @@ suite "MCP protocol":
       check connected(local.project,1)
     tx.writeLine("""{"jsonrpc":"2.0","method":"notifications/initialized"}""")
     let discovered = rpc("tools/list",%*{})["tools"]
-    check discovered.len == 13
+    check discovered.len == 14
     for t in discovered:
       let name = t["name"].getStr
       let args = case name
@@ -1090,6 +1250,8 @@ suite "MCP protocol":
         of "open_definition": %*{"file_path":"lib.py","symbol_name":"greet"}
         of "locate_name","search_text","task_context": %*{"query":"greet"}
         of "trace_name","symbol_context": %*{"symbol_name":"greet"}
+        of "batch_context": %*{"calls":[{"name":"list_paths","arguments":{}},
+          {"name":"locate_name","arguments":{"query":"greet"}}]}
         of "run_task": %*{"command":"echo ready"}
         of "condense_log": %*{"raw_output":"Error: test"}
         else: %*{}

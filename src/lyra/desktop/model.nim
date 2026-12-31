@@ -13,7 +13,7 @@ type
     clearStats,clearCache,copyConfig,copyCommand,integrate,unlink,hideWindow,
     client0,client1,client2,client3,client4,client5,connectNow,openActivity,dataOptions,englishUI,vietnameseUI,
     scopeAll,scopeNow,openFilter,pasteInside,pasteLog,copyLog,discardLog,focusLogSwitch,
-    lightSwitch,autoSwitch,hookSwitch,breakdownTab,dayPeriod,weekPeriod,monthPeriod,
+    lightSwitch,autoSwitch,hookSwitch,breakdownTab,dayPeriod,weekPeriod,monthPeriod,toolPeriod,semanticSwitch,moreTools,
     project0,project1,project2,project3,project4,project5,remove0,remove1,remove2,remove3,remove4,remove5,
     row0,row1,row2,row3,row4,row5
   Zone* = object
@@ -51,7 +51,7 @@ type
     appBase*:array[6,Counts]
     online*,configured*,hooked*:array[6,bool]
     folders*:array[6,FolderInfo]
-    period*,cpu*,ram*:int
+    period*,cpu*,ram*,toolPage*:int
     lastTime,lastCpu,checked:uint64
     hour:int64
     lastIndex:Time
@@ -212,6 +212,7 @@ proc selectProject*(a:var App,path:string,remember=true) =
   if not localFolder(w.root): fail(tr("The project must be on a local drive.","Dự án cần nằm trên ổ đĩa cục bộ."))
   let e=newEngine(w)
   a.engine=e
+  a.toolPage=0
   a.log=LogBuffer()
   a.sinceOpen=false
   a.stats=Counts()
@@ -252,6 +253,10 @@ proc control*(a:var App,action:Action) =
     a.mark(if e.remembers: tr("Index reuse enabled for this project","Đã bật ghi nhớ chỉ mục dự án")
            else: tr("Reuse off. Clear cache to remove saved entries.","Đã tắt. Chọn Dọn bộ nhớ để xóa chỉ mục cũ."))
     return
+  of semanticSwitch:
+    ctrl.semantic=not ctrl.semantic
+    a.mark(if ctrl.semantic:tr("Local semantic ranking on","Đã bật tìm kiếm ngữ nghĩa cục bộ")
+           else:tr("Local semantic ranking off","Đã tắt tìm kiếm ngữ nghĩa cục bộ"))
   of compactSwitch:
     e.w.setCompact(not e.w.compact)
     ctrl.reload=revision()

@@ -4,7 +4,7 @@ from std/unicode import validateUtf8
 export json
 
 const
-  Version* = "0.2.1"
+  Version* = "0.3.0"
   MaxRead* = 8 * 1024 * 1024
   CompactBytes* = 3200
   MaxReply* = 512 * 1024

@@ -1,6 +1,6 @@
-import std/[os, strutils, sets, tables, algorithm, editdistance]
-import ../engine/[workspace, state, views, tokenizer]
-import symbols, reader
+import std/[os, strutils, sets, tables, algorithm, editdistance, sequtils]
+import ../engine/[workspace, state, views, tokenizer, budget]
+import symbols, reader, semantics
 
 type
   Report = object
@@ -36,13 +36,28 @@ iterator scan(e: Engine, root: string, report: var Report, sourceOnly: bool):
     inc report.files
     yield (path, path.relativePath(e.w.root).slash, path.splitFile.ext.toLowerAscii, text)
 
-proc directoryTree*(e: Engine, root = ".", depth = 4): string =
+proc directoryTree*(e: Engine, root = ".", depth = 4, compact=false): string =
   let dir = e.w.resolve(root,true)
   let listing = e.w.listFiles(root, depth)
   result = dir.lastPathPart & "/\n"
   var prev: seq[string]
   var paths = listing.paths
   paths.sort()
+  if compact:
+    var lastDir=""
+    for path in paths:
+      let relative=path.relativePath(dir).slash
+      let split=relative.rfind('/')
+      let folder=if split<0:"." else:relative[0..<split]
+      if folder!=lastDir:
+        if lastDir.len>0: result.add '\n'
+        result.add folder & ":"
+        lastDir=folder
+      let name=relative[split+1..^1]
+      result.add " " & (if name.find(Whitespace)>=0: escape(name) else:name)
+      if result.len>64000: return capped(result,64000)
+    if listing.limited: result.add "\n[scan limit reached]"
+    return
   for path in paths:
     let parts = path.relativePath(dir).slash.split('/')
     var shared = 0
@@ -215,12 +230,73 @@ proc rankModules(files: var seq[Module]) =
     result = cmp((b.pinned,b.proximity,b.incoming),(a.pinned,a.proximity,a.incoming))
     if result == 0: result = cmp(a.name,b.name))
 
-proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], compact = false): string =
+proc snapshotPath(e:Engine):string = e.project / "index" / "structure.json"
+
+proc structureEntry(idx:IndexEntry):JsonNode =
+  var names:seq[string]
+  for sym in idx.items:
+    if names.len==6: break
+    if sym.name.len in 2..80 and sym.kind notin ["let","var","field"] and sym.name notin names:
+      names.add sym.name
+  %*[idx.key,names]
+
+proc projectChanges*(e:Engine,budget=800):string =
+  ## A checkpoint holds relative source paths, index fingerprints and a few
+  ## declaration names. Partial scans and previews never advance it.
+  if not e.remembers: fail("Enable project memory before requesting changes")
+  let path=e.snapshotPath
+  if symlinkExists(path) or symlinkExists(path.parentDir): fail("Linked project memory")
+  let policy= digest($(%e.w.ignores))
+  var previous=newJObject()
+  var initial=true
+  if fileExists(path):
+    let old=parseJson(readText(path,MaxRead))
+    if old.kind!=JObject or "files" notin old or old["files"].kind!=JObject: fail("Invalid project checkpoint. Clear cache to reset.")
+    if old{"policy"}.getStr==policy:
+      previous=old["files"]
+      initial=false
+  var report:Report
+  var current=newJObject()
+  for (file,name,ext,text) in scan(e,".",report,true):
+    let idx=e.indexSource(file,text)
+    current[name]=structureEntry(idx)
+  if report.limited or report.skipped>0:
+    return "Checkpoint unchanged. Incomplete scan." & report.summary
+  var added,modified,removed:seq[string]
+  if not initial:
+    for name,entry in current:
+      let titles=entry[1].getElems.mapIt(it.getStr).join(", ")
+      let suffix=if titles.len>0:"  " & titles else:""
+      if name notin previous: added.add "+ " & name & suffix
+      elif entry!=previous[name]: modified.add "~ " & name & suffix
+    for name in previous.keys:
+      if name notin current: removed.add "- " & name
+  if initial:
+    result="Saved project checkpoint (" & $current.len & " files)."
+  elif added.len+modified.len+removed.len==0:
+    return "No source changes."
+  else:
+    result="Changes +" & $added.len & " ~" & $modified.len & " -" & $removed.len & "\n" &
+      (modified & added & removed).join("\n")
+  if not result.fits(budget):
+    return fitText(result,budget,"\n[Preview. Checkpoint unchanged. Use force_full.]")
+  let content= $(%*{"policy":policy,"files":current})
+  if content.len>MaxRead or result.len>MaxReply: fail("Checkpoint too large")
+  let latest=e.readControls()
+  if latest.privateMode or latest.reload!=e.controls.reload: fail("Memory setting changed")
+  if not symlinkExists(path) and not symlinkExists(path.parentDir):
+    atomicWrite(path,content)
+  else: fail("Linked project memory")
+
+proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], compact = false, brief=false): string =
   let ceiling = budget*4
   var report: Report
   var files: seq[Module]
+  let init=e.remembers and root=="." and not fileExists(e.snapshotPath)
+  let checkpoint=newJObject()
   for (path,name,ext,text) in scan(e, root,report,true):
     let entry=e.indexSource(path,text)
+    if init: checkpoint[name]=structureEntry(entry)
     var file = Module(name: name, defs: entry.items)
     for f in focus:
       if name == f.slash or path.slash == f.slash or name.endsWith("/" & f.slash):
@@ -233,6 +309,15 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
         for word in identifiers(line):
           if word.len in 2..160 and file.uses.len < 3000: file.uses.incl identifierKey(word,ext)
     files.add file
+  if init and not report.limited and report.skipped==0:
+    try:
+      let latest=e.readControls()
+      let path=e.snapshotPath
+      let data= $(%*{"policy": digest($(%e.w.ignores)),"files":checkpoint})
+      if not latest.privateMode and latest.reload==e.controls.reload and data.len<=MaxRead and
+          not fileExists(path) and not symlinkExists(path) and not symlinkExists(path.parentDir):
+        atomicWrite(path,data)
+    except CatchableError: discard
   rankModules(files)
   result = "Repository map (" & $files.len & " files)" & report.summary & "\n"
   var blocks: seq[string]
@@ -253,11 +338,12 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
     # Spend the remaining budget on callable names instead of long parameter lists.
     # Keep filenames visible even for modules with no recognized declarations.
     for i,group in blocks.mpairs:
+      if brief and i>=10 and not files[i].pinned: continue
       var row=""
       for item in files[i].defs:
         if item.kind in ["let","const","val","var","field"]: continue
         let cell=(if row.len==0: "  " else: " ") & item.name & ":" & $item.first
-        if row.len+cell.len+1 > min(space,if files[i].pinned: 200 else: 72): break
+        if row.len+cell.len+1 > min(space,if files[i].pinned: 200 elif brief: 48 else: 72): break
         row.add cell
       if row.len>0:
         group.add row & "\n"
@@ -288,7 +374,8 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
       else: hi=mid
     result=fit
 
-proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=nil):string =
+proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=nil,
+                  semantic=false):string =
   ## Local lexical ranking. Never execute the task or send a prompt elsewhere.
   type Match=tuple[score:int,label:string,body:string,part:Fragment]
   var terms:seq[string]
@@ -299,6 +386,9 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
       if terms.len>=12: break
   if terms.len==0: fail("Include a filename, identifier or task keyword")
   var best:seq[Match]
+  var corpus:Corpus
+  type Target=tuple[path,name,key:string,first,last:int]
+  var candidates:seq[Target]
   var report:Report
   proc order(a,b:Match):int =
     result=cmp(b.score,a.score)
@@ -309,6 +399,12 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
     var lines:seq[string]
     var stamp:FileStamp
     for sym in entry.items:
+      if semantic and candidates.len<MaxDocuments and sym.kind notin ["let","var","field"]:
+        if lines.len==0:
+          lines=text.splitLines
+          stamp=fileVersion(text)
+        corpus.learn(path,entry.key,sym,lines)
+        candidates.add (path,name,entry.key,sym.first,sym.last)
       let ident=sym.name.toLowerAscii
       let signature=sym.signature.toLowerAscii
       var score=0
@@ -329,6 +425,39 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
         stop:(if raw.len==content.len:raw.len else:0))
       best.add (score,name & ":" & $sym.first & "-" & $sym.last,content &
         (if last<sym.last: "\n[…]" else: ""),part)
+      best.sort(order)
+      if best.len>limit: best.setLen(limit)
+  if semantic:
+    let scores=corpus.rank(query)
+    var ranked:seq[(int,int)]
+    for i,item in candidates:
+      let score=scores.getOrDefault((item.path,item.key,item.first))
+      if score>0: ranked.add (-score,i)
+    ranked.sort()
+    for (neg,i) in ranked:
+      if best.len>=limit and -neg<=best[^1].score: break
+      let t=candidates[i]
+      let label=t.name & ":" & $t.first & "-" & $t.last
+      var present=false
+      for hit in best.mitems:
+        if hit.label==label:
+          hit.score=max(hit.score,-neg)
+          present=true
+      if not present:
+        # Re-read only winning candidates. Never save a body or stale location.
+        try:
+          let path=e.w.resolve(t.name)
+          let text=readText(path,MaxSource)
+          if path!=t.path or e.indexSource(path,text).key!=t.key: continue
+          let lines=text.splitLines
+          let last=min(min(lines.len,t.last),t.first+8)
+          if t.first<1 or last<t.first: continue
+          let raw=lines[t.first-1..last-1].join("\n")
+          let content=capped(raw,570)
+          let part=Fragment(path:path,stamp:fileVersion(text),first:t.first,last:last,
+            stop:(if raw.len==content.len:raw.len else:0))
+          best.add (-neg,label,content & (if last<t.last:"\n[…]" else:""),part)
+        except CatchableError: continue
       best.sort(order)
       if best.len>limit: best.setLen(limit)
   for item in best:

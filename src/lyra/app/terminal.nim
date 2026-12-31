@@ -49,9 +49,44 @@ proc focusLog(raw:string):string =
         inc next
   if not found or result.len>=raw.len: result=raw
 
+proc gitReport(raw:string):string =
+  # Preserve every hunk, conflict, file path, user message and exit status.
+  # Only collapse well-known Git boilerplate in human-readable reports.
+  let rows=raw.splitLines
+  let diff=raw.startsWith("diff --git ")
+  let status=raw.startsWith("On branch ") or raw.startsWith("HEAD detached ")
+  let history=raw.startsWith("commit ")
+  if not (status or history or diff): return raw
+  var skip=0
+  for i,line in rows:
+    if i<skip: continue
+    if diff and line.startsWith("diff --git a/") and i+3<rows.len and
+        rows[i+1].startsWith("index ") and rows[i+2].startsWith("--- a/") and
+        rows[i+3].startsWith("+++ b/"):
+      let name=rows[i+2][6..^1]
+      if rows[i+3][6..^1]==name and line=="diff --git a/" & name & " b/" & name:
+        result.add "diff " & name & "\n"
+        skip=i+4
+        continue
+    if status and (line.startsWith("  (use \"git ") or line.startsWith("  (use 'git ")): continue
+    if (history or status) and line.len==0: continue
+    if history and line.startsWith("    "): result.add line[4..^1] & "\n"
+    else: result.add line & "\n"
+  if result.len==0 or result.len>=raw.len: result=raw
+
+proc progressKey(line:string):string =
+  # Collapse timestamped duplicates, retaining the first full timestamp.
+  if line.len>13 and line[0]=='[' and line[3]==':' and line[6]==':' and line[9]==']' and
+      line[1..2].allCharsInSet(Digits) and line[4..5].allCharsInSet(Digits) and
+      line[7..8].allCharsInSet(Digits): return line[10..^1]
+  line
+
 proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
                    focus = false): string =
   let raw = cleanText(text)
+  if mode=="git":
+    if compact and not failed and raw.len<=65536: return gitReport(raw)
+    if raw.len<=65536: return raw
   let lines = raw.splitLines
   var previous = ""
   var repeats, noise, passed: int
@@ -67,23 +102,28 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
     if not failed and context == 0 and mode != "generic":
       let test = mode in ["auto","pytest","cargo","nim","npm"] and
         (lowered.startsWith("[ok] ") or lowered.endsWith(" ... ok") or
-        " passed [" in lowered or lowered.startsWith("pass ") or lowered.startsWith("✓ "))
+        " passed [" in lowered or lowered.startsWith("pass ") or lowered.startsWith("✓ ") or
+        lowered.startsWith("--- pass: ") or
+        (lowered.startsWith("test ") and lowered.endsWith(" ... passed")))
       let build = mode in ["auto","cargo","nim","npm","git"] and
         (lowered.startsWith("cc: ") or lowered.startsWith("compiling ") or
          lowered.startsWith("downloading ") or lowered.startsWith("checking ") or
          lowered.startsWith("receiving objects:") or lowered.startsWith("resolving deltas:") or
+         lowered.startsWith("=== run ") or lowered.startsWith("building cxx object ") or lowered.startsWith("building c object ") or
+         lowered.startsWith("[info] downloading from ") or lowered.startsWith("[info] downloaded from ") or
          lowered.startsWith("npm http "))
       if test or build:
         if test: inc passed
         inc noise
         continue
     if context > 0: dec context
-    if line == previous and not error and not failed:
+    let key=if mode=="generic":line else:progressKey(line)
+    if key == previous and not error and not failed:
       inc repeats
     else:
       flushRepeats()
       result.add line & "\n"
-      previous = line
+      previous = key
   flushRepeats()
   if noise > 0:
     result.add "[omitted " & $noise & " build/pass lines"
@@ -216,4 +256,6 @@ proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
   if total > 2*cap: log.add "\n[capture limit reached]\n"
   log.add tail[max(0,tail.len-cap)..^1]
   let lead=(if result.code==124:"[timeout] " else:"") & "[exit " & $result.code & "]\n"
-  result.output=e.commandOutput(log,result.code,lead)
+  if command.startsWith("git ") or command.startsWith("\"git\" "):
+    result.output=e.filterOutput(log,mode="git",failed=result.code!=0,maxTokens=0,lead=lead)
+  else: result.output=e.commandOutput(log,result.code,lead)

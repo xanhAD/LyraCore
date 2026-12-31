@@ -6,15 +6,23 @@ import std/sha1
 import workspace, views, tokenizer
 import ../analysis/symbols
 
+# Append new names only. Indices are stable in existing local records.
+const ToolNames* = ["read_view","outline_file","open_definition","locate_name","trace_name",
+  "run_task","condense_log","project_brief","list_paths","session_metrics","search_text",
+  "symbol_context","task_context","batch_context"]
+
 type
+  ToolUsage* = object
+    calls*,errors*,tokens*:int64
   SourceKind* = enum reading, extraction, logs
   Comparison* = object
     input*, output*, saved*, extra*: int64
     percentSaved*: float
   Controls* = object
-    paused*, privateMode*, rememberIndex*: bool
+    paused*, privateMode*, rememberIndex*, semantic*: bool
     reload*, reset*: string
   Counts* = object
+    tools*:array[ToolNames.len,ToolUsage]
     reads*, hits*, diffs*, analyzed*, indexHits*, inputBytes*, outputBytes*: int64
     mcpCalls*, mcpErrors*, lastMcpAt*: int64
     readIn*, readOut*, extractIn*, extractOut*, logIn*, logOut*: int64
@@ -29,7 +37,7 @@ type
     days*: array[30,int64]
     indexSize*: int64
   IndexEntry* = ref object
-    key: string
+    key*: string
     items*: seq[Symbol]
     locations*: Table[string,seq[int]]
     complete*: bool
@@ -46,7 +54,7 @@ type
     indexBytes: int
     project*, record: string
 
-proc digest(s: string): string = $secureHash(s)
+proc digest*(s: string): string = $secureHash(s)
 
 proc readControls*(e: Engine): Controls =
   let file = e.project / "controls.json"
@@ -54,7 +62,7 @@ proc readControls*(e: Engine): Controls =
   if symlinkExists(file): fail("Linked controls file")
   let data = parseJson(readText(file, 4096))
   if data.kind != JObject: fail("Invalid project controls")
-  result = Controls(rememberIndex:data{"rememberIndex"}.getBool, paused: data{"paused"}.getBool, privateMode: data{"privateMode"}.getBool,
+  result = Controls(semantic:data{"semantic"}.getBool,rememberIndex:data{"rememberIndex"}.getBool, paused: data{"paused"}.getBool, privateMode: data{"privateMode"}.getBool,
     reload: data{"reload"}.getStr, reset: data{"reset"}.getStr)
 
 proc setControls*(e: Engine, value: Controls) =
@@ -132,6 +140,11 @@ proc startBucket*(e:Engine) =
 
 proc noteMcpCall*(e: Engine, name: string, failed: bool, replyBytes: int, tokens=0'i64) =
   ## Only numeric metrics, protocol tool name, timestamp and server version.
+  let i=ToolNames.find(name)
+  if i>=0:
+    inc e.counts.tools[i].calls
+    if failed: inc e.counts.tools[i].errors
+    e.counts.tools[i].tokens+=tokens
   inc e.counts.mcpCalls
   if failed: inc e.counts.mcpErrors
   e.counts.lastTool = name
@@ -154,6 +167,12 @@ proc addRecord(c:var Counts,record:JsonNode) =
       if not (isComparison and incompatible):
         let n=record{field}.getBiggestInt(0)
         if n>0 and n<=high(int64)-value: value+=n
+  for i,row in record{"tools"}.getElems:
+    if i>=ToolNames.len: break
+    if row.kind!=JObject: continue
+    for field,n in fieldPairs(c.tools[i]):
+      let value=row{field}.getBiggestInt(0)
+      if value>0 and value<=high(int64)-n: n+=value
   let stamp=record{"lastMcpAt"}.getBiggestInt(0)
   if stamp>c.lastMcpAt and stamp<253402300799000'i64:
     c.lastMcpAt=stamp
@@ -166,7 +185,7 @@ proc reportData*(e:Engine,detail=true):ReportData =
   for file in walkFiles(e.project / "stats" / "*.json"):
     try:
       if symlinkExists(file): continue
-      let record=parseJson(readText(file,4096))
+      let record=parseJson(readText(file,16384))
       if record.kind!=JObject: continue
       result.total.addRecord(record)
       if not detail: continue
@@ -195,6 +214,9 @@ proc since*(now, baseline: Counts): Counts =
   for field,n,b in fieldPairs(result,baseline):
     when n is int64 and field notin ["lastMcpAt","lastReplyBytes"]:
       n = max(0'i64, n-b)
+  for i in 0..<ToolNames.len:
+    for field,n,b in fieldPairs(result.tools[i],baseline.tools[i]):
+      n=max(0'i64,n-b)
   if result.mcpCalls==0:
     result.lastMcpAt=0
     result.lastTool=""
@@ -235,6 +257,20 @@ proc breakdown*(c: Counts, asBytes = false): array[4, Comparison] =
    compareSizes(c.logIn, c.logOut, asBytes),
    compareSizes(oldIn, oldOut, asBytes)]
 
+proc rankedTools*(c:Counts):seq[int] =
+  for i,row in c.tools:
+    if row.calls>0: result.add i
+  result.sort(proc(a,b:int):int =
+    result=cmp(c.tools[b].tokens,c.tools[a].tokens)
+    if result==0: result=cmp(a,b))
+
+proc toolStats*(c:Counts):string =
+  for i in c.rankedTools():
+    let row=c.tools[i]
+    if result.len==0: result="Tool | calls | errors | reply tokens"
+    result.add "\n" & ToolNames[i] & " " & $row.calls & " " & $row.errors & " " & $row.tokens
+  if result.len==0: result="No MCP tool usage recorded."
+
 proc stats*(c: Counts): string =
   result = "MCP reply tokens (o200k_base): " & $c.mcpTokens & "\nRepeated reads: " & $c.repeatedReads &
     "\nMCP calls: " & $c.mcpCalls & " (failed: " & $c.mcpErrors & ")" &
@@ -243,6 +279,7 @@ proc stats*(c: Counts): string =
     "\nDiffs (Modified): " & $c.diffs & "\nIndex hits: " & $c.indexHits &
     "\nReused from disk: " & $c.diskHits & "\nParsed files: " & $c.analyzed & "\nCompared bytes (in / out): " &
     $c.inputBytes & " / " & $c.outputBytes
+  if c.rankedTools().len>0: result.add "\n" & c.toolStats()
   if c.filteredRuns>0: result.add "\nFiltered builds: " & $c.filteredRuns
   if c.inputBytes > 0:
     let pct = (1 - c.outputBytes.float / c.inputBytes.float) * 100

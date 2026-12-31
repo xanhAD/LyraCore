@@ -108,6 +108,9 @@ proc nimName*(name: string): string =
   if name.len == 0: return ""
   name[0] & name[1..^1].replace("_","").toLowerAscii
 
+proc identifierKey*(name,ext:string):string =
+  if ext in NimExt: nimName(name) else: name
+
 proc sameName*(a,b,ext: string): bool =
   if ext in NimExt: nimName(a) == nimName(b) else: a == b
 
@@ -266,9 +269,8 @@ proc parseSymbols*(lines: seq[string], ext: string): seq[Symbol] =
         discard # editors routinely send unfinished declarations
   result = lexicalSymbols(lines,ext)
 
-proc outline*(text, ext: string): string =
+proc outline*(text:string, symbols:seq[Symbol]): string =
   let lines = text.splitLines
-  let symbols = parseSymbols(lines, ext)
   if symbols.len == 0:
     return "[No recognized declarations, preview]\n" & capped(lines[0 ..< min(20,lines.len)].join("\n"), 2000)
   for sym in symbols:
@@ -277,16 +279,18 @@ proc outline*(text, ext: string): string =
     result.add '\n'
     if result.len > MaxReply: return capped(result)
 
+proc outline*(text,ext:string):string = outline(text,parseSymbols(text.splitLines,ext))
+
 proc numbered*(lines: seq[string], first, last: int): string =
   for n in first..last:
     result.add $n & ": " & lines[n-1] & "\n"
     if result.len > MaxReply: return capped(result)
 
-proc symbolSelection*(text, ext, name: string, occurrence = 0):
+proc symbolSelection*(text, ext, name: string, occurrence:int, symbols:seq[Symbol]):
     tuple[body: string, ranges: seq[tuple[first, last: int]]] =
   let lines = text.splitLines
   var matches = 0
-  for sym in parseSymbols(lines, ext):
+  for sym in symbols:
     if sameName(sym.name, name, ext):
       inc matches
       if occurrence != 0 and occurrence != matches: continue
@@ -300,4 +304,4 @@ proc symbolSelection*(text, ext, name: string, occurrence = 0):
   if result.body.len == 0: fail("Symbol '" & name & "' was not found")
 
 proc symbolText*(text, ext, name: string, occurrence = 0): string =
-  symbolSelection(text,ext,name,occurrence).body
+  symbolSelection(text,ext,name,occurrence,parseSymbols(text.splitLines,ext)).body

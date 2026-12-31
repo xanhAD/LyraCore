@@ -88,27 +88,25 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
   var r: Report
   var count = 0
   let needle = if sensitive: q else: q.toLowerAscii
-  for (_,name,ext,text) in scan(e, root,r,references):
+  for (path,name,ext,text) in scan(e,root,r,references):
     var firstHit=true
-    let lines = text.splitLines
-    let code = if references: masked(lines, ext) else: lines
-    for i,line in code:
-      var found = false
-      if references:
-        for word in identifiers(line):
-          if sameName(word,q,ext):
-            found = true
-            break
-      else:
-        found = needle in (if sensitive: line else: line.toLowerAscii)
-      if found:
-        inc count
-        let prefix=if firstHit or not e.w.compact: name & ":" else: "  "
-        result.add prefix & $(i+1) & "  " & capped(lines[i].strip,320) & "\n"
-        firstHit=false
-        if count >= limit:
-          result.add "[result limit reached]"
-          return
+    let refs=if references: e.indexSource(path,text).referenceLines(text,ext,q) else: @[]
+    if references and refs.len==0: continue
+    let lines=text.splitLines
+    template emitRow(row:int) =
+      inc count
+      let prefix=if firstHit or not e.w.compact: name & ":" else: "  "
+      result.add prefix & $row & "  " & capped(lines[row-1].strip,320) & "\n"
+      firstHit=false
+      if count>=limit:
+        result.add "[result limit reached]"
+        return
+    if references:
+      for row in refs:
+        if row in 1..lines.len: emitRow(row)
+    else:
+      for i,line in lines:
+        if needle in (if sensitive: line else: line.toLowerAscii): emitRow(i+1)
   if count == 0: result = "No matches for " & q
   result.add r.summary
 
@@ -122,7 +120,8 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
   var more = false
   for (path,name,ext,text) in scan(e,root,report,true):
     var declared: HashSet[int]
-    for item in e.indexFile(path,text):
+    let entry=e.indexSource(path,text)
+    for item in entry.items:
       if sameName(item.name,symbol,ext):
         declared.incl item.first
         inc matches
@@ -134,17 +133,18 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
     if uses.len >= limit:
       more = true
       continue
-    let lines = text.splitLines
+    let refs=entry.referenceLines(text,ext,symbol)
+    if refs.len==0: continue
+    let lines=text.splitLines
     var firstUse=true
-    for i,code in masked(lines,ext):
-      if i+1 in declared: continue
-      for word in identifiers(code):
-        if sameName(word,symbol,ext):
-          let prefix=if firstUse or not e.w.compact: name & ":" else: "  "
-          uses.add prefix & $(i+1) & "  " & capped(lines[i].strip,300)
-          firstUse=false
-          break
-      if uses.len >= limit: break
+    for row in refs:
+      if row notin 1..lines.len or row in declared: continue
+      if uses.len>=limit:
+        more=true
+        break
+      let prefix=if firstUse or not e.w.compact: name & ":" else: "  "
+      uses.add prefix & $row & "  " & capped(lines[row-1].strip,300)
+      firstUse=false
   let refs=if uses.len>0: uses.join("\n") else: "(none)"
   let suffix=(if more: "\n[results limited]" else: "") & report.summary
   # Never guess between overloads, even when max_results hides a candidate.
@@ -170,8 +170,9 @@ proc rankModules(files: var seq[Module]) =
   for i,file in files:
     for item in file.defs:
       if item.kind in ["let","const","val","var"] or item.name.len < 3: continue
-      let owner = source.getOrDefault(item.name,i)
-      source[item.name] = if owner == i: i else: -1
+      let key=identifierKey(item.name,file.name.splitFile.ext.toLowerAscii)
+      let owner = source.getOrDefault(key,i)
+      source[key] = if owner == i: i else: -1
   for i in 0..<files.len:
     var targets: HashSet[int]
     for word in files[i].uses:
@@ -190,13 +191,18 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
   var report: Report
   var files: seq[Module]
   for (path,name,ext,text) in scan(e, root,report,true):
-    var file = Module(name: name, defs: e.indexFile(path,text))
+    let entry=e.indexSource(path,text)
+    var file = Module(name: name, defs: entry.items)
     for f in focus:
       if name == f.slash or path.slash == f.slash or name.endsWith("/" & f.slash):
         file.pinned = true
-    for line in masked(text.splitLines,ext):
-      for word in identifiers(line):
-        if word.len in 2..160 and file.uses.len < 3000: file.uses.incl word
+    if entry.complete:
+      for word in entry.locations.keys:
+        if word.len>=2: file.uses.incl word
+    else:
+      for line in masked(text.splitLines,ext):
+        for word in identifiers(line):
+          if word.len in 2..160 and file.uses.len < 3000: file.uses.incl identifierKey(word,ext)
     files.add file
   rankModules(files)
   result = "Repository map (" & $files.len & " files)" & report.summary & "\n"

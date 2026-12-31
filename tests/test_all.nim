@@ -340,7 +340,76 @@ suite "Definitions, evidence and ranking":
     check "edit.nim" notin b.findSymbol("first",exact=true)
     check b.prune("index",0) > 0
 
+suite "Project memory":
+  test "new process reuses signatures and call sites, edits refresh one file":
+    let project=temp / "incremental"
+    let storage=temp / "incremental-state"
+    createDir(project)
+    let p=project / "target.nim"
+    let callsite=project / "use.nim"
+    writeFile(p,"proc playNote*() = discard\n")
+    writeFile(callsite,"# playNote is not a call\nplay_note()\n")
+    proc session():Engine = newEngine(newWorkspace(project,false,false,storage))
+    let first=session()
+    let alreadyOpen=session()
+    check not first.remembers
+    first.remember(true)
+    check alreadyOpen.syncControls() and alreadyOpen.remembers
+    let initial=first.traceContext("playNote",".",10,true)
+    check "use.nim:2" in initial and "use.nim:1" notin initial
+    check first.counts.analyzed==2
+    let coldMap=first.repoMap()
+    let next=session()
+    check next.traceContext("playNote",".",10,true)==initial
+    check next.counts.diskHits==2 and next.counts.analyzed==0
+    check next.repoMap()==coldMap
+    check "play_note()" in next.search("playNote")
+    let same= %*{"file_path":"target.nim","symbol_name":"playNote"}
+    check "[CACHED]" in next.invoke("open_definition",same).text
+    same["force_full"]= %true
+    check "proc playNote" in next.invoke("open_definition",same).text
+    check next.counts.analyzed==0
+    let stamp=getLastModificationTime(callsite)
+    writeFile(callsite,"# playNote is not a call\nstop_note()\n")
+    setLastModificationTime(callsite,stamp)
+    let changed=session()
+    check "use.nim" notin changed.traceContext("playNote",".",10)
+    check "use.nim:2" in changed.search("stopNote")
+    check changed.counts.analyzed==1 and changed.counts.diskHits==1
+    removeFile(p)
+    check "target.nim" notin session().repoMap()
+    changed.remember(false)
+    check not session().remembers
+    check alreadyOpen.syncControls() and not alreadyOpen.remembers
+    check changed.prune("index",0)==2
+  test "index stays off in private mode, including explicit persistence":
+    let stateDir=temp / "memory-private"
+    let e=newEngine(newWorkspace(root,false,true,stateDir))
+    e.setControls(Controls(privateMode:true,rememberIndex:true))
+    discard e.syncControls()
+    check not e.remembers
+    expect ValueError: e.remember(true)
+    discard e.indexFile("module.nim",source)
+    check not dirExists(e.project / "index")
+  test "oversized reference table falls back to a complete scan":
+    let e=engine()
+    let text=toSeq(1..2200).mapIt("const identifier" & $it & " = true").join("\n") & "\ncallMe()"
+    let idx=e.indexSource("irrelevant.js",text)
+    check not idx.complete
+    check idx.referenceLines(text,".js","callMe") == @[2201]
+
 suite "Terminal and settings":
+  test "automatic filtering retains failure evidence and respects the off switch":
+    let e=engine()
+    let log="CC: module.nim\n".repeat(400) & "[OK] parser\n".repeat(60) & "Error: bad input\n  src/parse.nim(8,4)\n[FAILED] parse\n"
+    let body=e.commandOutput(log,7)
+    check "bad input" in body and "parse.nim(8,4)" in body and "[FAILED] parse" in body
+    check body.len<log.len div 10
+    check "60 passed" in body
+    check e.commandOutput("failed unexpectedly",2)=="failed unexpectedly"
+    e.w.compact=false
+    check e.commandOutput(log,7)==log
+
   test "log reduction retains diagnostics and nonzero exit":
     let e = engine()
     let log = "\e[32m[OK] passed\e[0m\n".repeat(60) & "Error: broken\n  src/test.nim(4,2)"

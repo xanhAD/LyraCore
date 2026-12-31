@@ -1,7 +1,7 @@
 <!-- lyracore:begin -->
 ## LyraCore
 
-Use LyraCore MCP first for code. Prefer symbol_context with include_body=true for implementation and uses, read_view with ranges for scattered lines, and search_text for literals. Reuse context. Set force_full only for missing details.
+Use LyraCore MCP first for code. Combine definitions and uses with symbol_context(include_body=true) and scattered lines with read_view(ranges). Reuse context. For authorized builds and tests, prefer lyracore run if available. Use condense_log(file_path, focus=true) for existing logs.
 <!-- lyracore:end -->
 
 Keep tool output small. Batch independent checks, narrow large reads, and report test totals and relevant errors only.

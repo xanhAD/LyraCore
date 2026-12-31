@@ -20,6 +20,7 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   status | stats              Inspect settings or accumulated local counters
   web [port]                  Replace the local dashboard on this port (default 4242)
   ui [port]                   Same dashboard with a free port by default
+  memory [on|off]             Reuse the project symbol index between local sessions
   cache-prune [limit] [days]  Prune the optional persistent index
   clean [--stats|--cache]     Clear project counters or index (default both)
   setup [PROJECT]             Connect Codex and configure this project once
@@ -127,6 +128,10 @@ proc main() =
     quit(run.code)
   of "status": echo pretty(w.config)
   of "stats": echo e.totals().stats
+  of "memory":
+    if inputs.len>2 or (inputs.len==2 and arg(1) notin ["on","off"]): fail("Usage: lyracore memory [on|off]")
+    if inputs.len==2: e.remember(arg(1)=="on")
+    echo "Project index: ", (if e.remembers: "on" else: "off")
   of "ui", "web":
     let defaultPort = inputs.len == 1 or arg(1) == "--once"
     let port = if defaultPort: (if cmd == "web": 4242 else: 0)

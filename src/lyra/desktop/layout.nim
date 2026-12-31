@@ -336,7 +336,10 @@ proc activityPage(a:var App,c:Canvas,w:int) =
       c.label(info,x+42,y,w-421,37,14,ink,true,mono=true)
       c.label(if event.errors<0:tr("Latest call","Lần gọi gần nhất") else: number(event.calls) & tr((if event.calls==1:" call  ·  " else:" calls  ·  ")," lượt  ·  ") & number(event.errors) & tr((if event.errors==1:" error" else:" errors")," lỗi"),x+w-368,y,171,37,13,sub,false,right)
       c.label(whenCalled(event.stamp),x+w-182,y,155,37,14,sub,false,right)
-  c.label(tr("Each row shows the last tool called during a refresh interval.","Mỗi dòng hiển thị công cụ cuối cùng trong một lần cập nhật."),x+22,622,w-44,28,13,sub)
+  let counts=a.visibleStats()
+  let summary=tr("Index   ·   ","Chỉ mục   ·   ") & number(counts.analyzed) & tr(" parsed   /   "," đã phân tích   /   ") &
+    number(counts.indexHits) & tr(" reused   /   "," dùng lại   /   ") & number(counts.diskHits) & tr(" from disk"," từ ổ đĩa")
+  c.label(summary,x+22,622,w-44,28,13,sub)
 
 proc connectPage(a:var App,c:Canvas,w:int) =
   let x=mainX
@@ -378,24 +381,28 @@ proc connectPage(a:var App,c:Canvas,w:int) =
   c.label(if manual:tr("Your client must support running a local MCP server.","Ứng dụng cần hỗ trợ chạy máy chủ cục bộ.") elif sel==claudeDesktop:tr("Applies to this Windows account. Restart Claude after saving.","Cấu hình áp dụng cho tài khoản Windows này. Mở lại Claude sau khi lưu.") else:tr("After saving, reopen the project or start a new chat.","Sau khi lưu, mở lại dự án hoặc bắt đầu phiên trò chuyện mới."),x+23,600,w-46,36,14,sub)
 
 proc row(a:var App,c:Canvas,id:Action,x,y,w:int,title,subtitle:string,on:bool) =
-  c.label(title,x+22,y+8,w-120,28,16,ink,true)
-  c.label(subtitle,x+22,y+36,w-122,24,13,sub)
-  a.toggle(c,id,x+w-69,y+22,on)
+  c.label(title,x+22,y+4,w-120,26,16,ink,true)
+  c.label(subtitle,x+22,y+30,w-122,23,13,sub)
+  a.toggle(c,id,x+w-69,y+17,on)
 
 proc preferencesPage(a:var App,c:Canvas,w:int) =
   let x=mainX
   c.label(tr("Application","Ứng dụng"),x,102,w,32,17,ink,true)
-  c.box(x,146,w,216,panel,16,edge)
-  a.row(c,motionSwitch,x,148,w,tr("Animations","Hiệu ứng chuyển động"),tr("Animate page transitions, charts and switches","Chuyển trang, biểu đồ và công tắc"),not a.prefs.reduceMotion)
-  a.row(c,traySwitch,x,218,w,tr("Close to system tray","Thu về khay khi đóng"),tr("Click the LyraCore tray icon to reopen the app","Nhấp vào biểu tượng LyraCore để mở lại"),a.prefs.minimizeToTray)
-  a.row(c,loginSwitch,x,288,w,tr("Start with Windows","Khởi động cùng Windows"),tr("Run in the system tray when you sign in","Chạy trong khay hệ thống khi đăng nhập"),a.startup)
-  for y in [217,287]: c.box(x+22,y,w-44,1,edge)
-  c.label(tr("Current project","Dự án hiện tại"),x,379,w,32,17,ink,true)
-  c.box(x,422,w,240,panel,16,edge)
+  c.box(x,142,w,184,panel,16,edge)
+  a.row(c,motionSwitch,x,143,w,tr("Animations","Hiệu ứng chuyển động"),tr("Animate page transitions, charts and switches","Chuyển trang, biểu đồ và công tắc"),not a.prefs.reduceMotion)
+  a.row(c,traySwitch,x,204,w,tr("Close to system tray","Thu về khay khi đóng"),tr("Click the LyraCore tray icon to reopen the app","Nhấp vào biểu tượng LyraCore để mở lại"),a.prefs.minimizeToTray)
+  a.row(c,loginSwitch,x,265,w,tr("Start with Windows","Khởi động cùng Windows"),tr("Run in the system tray when you sign in","Chạy trong khay hệ thống khi đăng nhập"),a.startup)
+  for y in [203,264]: c.box(x+22,y,w-44,1,edge)
+  c.label(tr("Current project","Dự án hiện tại"),x,336,w,32,17,ink,true)
+  c.box(x,374,w,288,panel,16,edge)
   if a.active:
-    a.row(c,compactSwitch,x,429,w,tr("Compact responses","Rút gọn phản hồi"),tr("Skip repeated code and send only changes when possible","Chỉ trả về phần mã đã đổi khi có thể"),a.engine.w.compact)
-    a.row(c,statsSwitch,x,500,w,tr("Save statistics locally","Lưu thống kê trên máy"),tr("Turn off to stop saving statistics and new index entries","Tắt để ngừng ghi số liệu và chỉ mục mới"),not a.engine.controls.privateMode)
-    for y in [499,571]: c.box(x+22,y,w-44,1,edge)
+    a.row(c,compactSwitch,x,377,w,tr("Compact responses","Rút gọn phản hồi"),tr("Skip repeated code and send only changes when possible","Chỉ trả về phần mã đã đổi khi có thể"),a.engine.w.compact)
+    a.row(c,statsSwitch,x,441,w,tr("Local storage","Lưu cục bộ"),tr("Turn off to stop saving statistics and new index entries","Tắt để ngừng ghi số liệu và chỉ mục mới"),not a.engine.controls.privateMode)
+    let reuse=not a.engine.controls.privateMode and a.engine.controls.rememberIndex
+    let hint=if a.engine.controls.privateMode: tr("Local storage is off","Đã tắt lưu cục bộ")
+             else: tr("Save symbol signatures and reference locations on this device","Lưu chữ ký hàm và vị trí sử dụng trên thiết bị này")
+    a.row(c,memorySwitch,x,505,w,tr("Remember project structure","Ghi nhớ cấu trúc dự án"),hint,reuse)
+    for y in [439,503,569]: c.box(x+22,y,w-44,1,edge)
     a.button(c,clearCache,x+22,594,165,tr("Clear cache","Dọn bộ nhớ"),false,clearCache)
     a.button(c,clearStats,x+200,594,164,tr("Clear stats","Xóa thống kê"),false,clearStats,true)
     a.button(c,forget,x+w-174,594,151,tr("Forget project","Quên dự án"))

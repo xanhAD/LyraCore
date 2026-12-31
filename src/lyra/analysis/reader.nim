@@ -174,7 +174,7 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   if query.len > 0: view = lookup(text, query)
   elif symbol.len > 0:
     if text.len > MaxSource: fail("Source exceeds 1 MiB. Select a line range")
-    let selection = symbolSelection(text,ext,symbol,occurrence)
+    let selection = symbolSelection(text,ext,symbol,occurrence,e.indexFile(resolved,text))
     view = selection.body
     # Definitions and line ranges share a snapshot, even across MCP tools.
     if e.w.compact and selection.ranges.len in 1..16 and (force or view.len<=CompactBytes) and view.len < MaxReply:

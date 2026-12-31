@@ -1,5 +1,5 @@
 ## The CLI and MCP transports dispatch the same validated operation.
-import std/[os, strutils, sequtils]
+import std/sequtils
 import ../engine/[workspace, state, views]
 import ../analysis/[symbols, reader, repository]
 import ../app/terminal
@@ -26,8 +26,7 @@ proc execute*(e: Engine, op: Operation): Outcome =
   of Action.outlineFile:
     let path = e.w.resolve(file)
     let text = readText(path, MaxSource)
-    let ext = path.splitFile.ext.toLowerAscii
-    result.text = outline(text,ext)
+    result.text = outline(text,e.indexFile(path,text))
     sourceBytes = text.len
   of Action.locateName:
     result.text = e.findSymbol(query,root,a{"exact"}.getBool,a{"max_results"}.getInt(15))

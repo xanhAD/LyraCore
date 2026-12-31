@@ -104,7 +104,7 @@ proc command(id:Action) =
     app.selected=Client(ord(id)-ord(client0))
     app.linked=app.wired()
   of hideWindow: hide()
-  of motionSwitch,traySwitch,loginSwitch,compactSwitch,statsSwitch:
+  of motionSwitch,traySwitch,loginSwitch,compactSwitch,statsSwitch,memorySwitch:
     case id
     of motionSwitch:
       app.prefs.reduceMotion=not app.prefs.reduceMotion

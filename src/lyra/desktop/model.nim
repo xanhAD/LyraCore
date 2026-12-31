@@ -9,7 +9,7 @@ type
   View* = enum home,activity,filterView,connections,preferences,privacy
   Action* = enum
     none,overview,events,cleaner,apps,options,security,choose,swap,play,restart,refresh,
-    units,statsSwitch,compactSwitch,motionSwitch,traySwitch,loginSwitch,forget,
+    units,statsSwitch,memorySwitch,compactSwitch,motionSwitch,traySwitch,loginSwitch,forget,
     clearStats,clearCache,copyConfig,copyCommand,integrate,unlink,hideWindow,
     client0,client1,client2,client3,client4,client5,connectNow,openActivity,dataOptions,englishUI,vietnameseUI,
     scopeAll,scopeNow,openFilter,pasteInside,pasteLog,copyLog,discardLog,focusLogSwitch
@@ -160,6 +160,15 @@ proc control*(a:var App,action:Action) =
     ctrl.privateMode=not ctrl.privateMode
     ctrl.reload=revision()
     a.mark(if ctrl.privateMode: tr("Stopped saving statistics and index data","Đã dừng ghi thống kê và chỉ mục") else: tr("Local statistics enabled","Đã bật ghi thống kê cục bộ"))
+  of memorySwitch:
+    if ctrl.privateMode:
+      a.mark(tr("Enable local storage first","Hãy bật lưu cục bộ trước"))
+      return
+    e.remember(not ctrl.rememberIndex)
+    discard a.inspect(true)
+    a.mark(if e.remembers: tr("Index reuse enabled for this project","Đã bật ghi nhớ chỉ mục dự án")
+           else: tr("Reuse off. Clear cache to remove saved entries.","Đã tắt. Chọn Dọn bộ nhớ để xóa chỉ mục cũ."))
+    return
   of compactSwitch:
     e.w.setCompact(not e.w.compact)
     ctrl.reload=revision()

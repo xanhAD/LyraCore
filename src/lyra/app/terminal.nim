@@ -54,7 +54,7 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
   let raw = cleanText(text)
   let lines = raw.splitLines
   var previous = ""
-  var repeats, noise: int
+  var repeats, noise, passed: int
   var context = 0
   template flushRepeats() =
     if repeats > 0:
@@ -74,6 +74,7 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
          lowered.startsWith("receiving objects:") or lowered.startsWith("resolving deltas:") or
          lowered.startsWith("npm http "))
       if test or build:
+        if test: inc passed
         inc noise
         continue
     if context > 0: dec context
@@ -84,7 +85,10 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
       result.add line & "\n"
       previous = line
   flushRepeats()
-  if noise > 0: result.add "[omitted " & $noise & " build/pass lines]\n"
+  if noise > 0:
+    result.add "[omitted " & $noise & " build/pass lines"
+    if passed>0: result.add ", " & $passed & " passed"
+    result.add "]\n"
   if not compact or result.len >= raw.len: result = raw
   if focus and compact: result=focusLog(result)
   if result.len > 65536:
@@ -95,6 +99,24 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
 proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false, focus = false): string =
   result = summarizeLog(text,mode,failed,e.w.compact,focus)
   e.measure(text.len, result, logs)
+
+proc commandOutput*(e:Engine,log:string,code:int):string =
+  ## Reduce build/test output at the process boundary, before transport.
+  ## Apply diagnostic focus only to failed commands and recognizable build logs.
+  var build=false
+  var failures=false
+  for line in log.splitLines:
+    let s=strutils.strip(line).toLowerAscii
+    if s.startsWith("cc: ") or s.startsWith("[ok] ") or s.startsWith("[suite]") or
+        s.startsWith("compiling ") or s.startsWith("pass ") or
+        s.startsWith("checking ") or s.startsWith("✓ "): build=true
+    if s.startsWith("[failed]") or s.startsWith("error:") or " error " in s or
+        "error:" in s or "traceback (" in s or "assertionerror" in s or
+        s.startsWith("fatal:") or s.startsWith("panic:"): failures=true
+    if build and failures: break
+  # Unknown failures can contain the only useful diagnostic. Leave them intact.
+  let protect=code!=0 and not failures
+  result=e.filterOutput(log,failed=protect,focus=failures and (code!=0 or build))
 
 proc available(p: Process): bool =
   when defined(windows): p.hasData
@@ -162,4 +184,4 @@ proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
   if total > 2*cap: log.add "\n[capture limit reached]\n"
   log.add tail[max(0,tail.len-cap)..^1]
   result.output = (if result.code == 124: "[timeout] " else: "") &
-    "[exit " & $result.code & "]\n" & e.filterOutput(log,failed=result.code != 0)
+    "[exit " & $result.code & "]\n" & e.commandOutput(log,result.code)

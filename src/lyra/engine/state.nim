@@ -12,23 +12,27 @@ type
     input*, output*, saved*, extra*: int64
     percentSaved*: float
   Controls* = object
-    paused*, privateMode*: bool
+    paused*, privateMode*, rememberIndex*: bool
     reload*, reset*: string
   Counts* = object
     reads*, hits*, diffs*, analyzed*, indexHits*, inputBytes*, outputBytes*: int64
     mcpCalls*, mcpErrors*, lastMcpAt*: int64
     readIn*, readOut*, extractIn*, extractOut*, logIn*, logOut*: int64
+    diskHits*: int64
     lastTool*, lastVersion*: string
     lastReplyBytes*, mcpBytes*, measuredCalls*: int64
-  IndexEntry = object
+  IndexEntry* = ref object
     key: string
-    items: seq[Symbol]
+    items*: seq[Symbol]
+    locations*: Table[string,seq[int]]
+    complete*: bool
   Engine* = ref object
     w*: Workspace
     counts*: Counts
     controls*: Controls
     views*: ViewStore
     index: Table[string, IndexEntry]
+    indexBytes: int
     project*, record: string
 
 proc digest(s: string): string = $secureHash(s)
@@ -39,7 +43,7 @@ proc readControls*(e: Engine): Controls =
   if symlinkExists(file): fail("Linked controls file")
   let data = parseJson(readText(file, 4096))
   if data.kind != JObject: fail("Invalid project controls")
-  result = Controls(paused: data{"paused"}.getBool, privateMode: data{"privateMode"}.getBool,
+  result = Controls(rememberIndex:data{"rememberIndex"}.getBool, paused: data{"paused"}.getBool, privateMode: data{"privateMode"}.getBool,
     reload: data{"reload"}.getStr, reset: data{"reset"}.getStr)
 
 proc setControls*(e: Engine, value: Controls) =
@@ -57,16 +61,30 @@ proc newEngine*(w: Workspace): Engine =
 proc syncControls*(e: Engine): bool =
   ## Called at the tool boundary. A reload never kills Codex's stdio process.
   let next = e.readControls()
-  if next.reload != e.controls.reload or next.privateMode != e.controls.privateMode:
+  if next.reload != e.controls.reload or next.privateMode != e.controls.privateMode or
+      next.rememberIndex != e.controls.rememberIndex:
     let workspace = newWorkspace(e.w.root, e.w.allowRun, e.w.persist, e.w.state)
     e.w = workspace
     e.views = ViewStore()
     e.index.clear()
+    e.indexBytes = 0
   if next.reset != e.controls.reset or next.privateMode != e.controls.privateMode:
     e.counts = Counts()
     e.record = e.project / "stats" / (revision() & ".json")
   e.controls = next
   not next.paused
+
+proc remembers*(e: Engine): bool =
+  (e.w.persist or e.controls.rememberIndex) and not e.controls.privateMode
+
+proc remember*(e: Engine, enabled: bool) =
+  var settings = e.readControls()
+  if enabled and settings.privateMode: fail("Local storage is disabled in project settings")
+  if settings.rememberIndex != enabled:
+    settings.rememberIndex = enabled
+    settings.reload = revision()
+    e.setControls(settings)
+  discard e.syncControls()
 
 proc saveStats*(e: Engine) =
   if e.controls.privateMode: return
@@ -152,7 +170,7 @@ proc stats*(c: Counts): string =
     "\nLast MCP tool: " & c.lastCall &
     "\nTotal Reads: " & $c.reads & "\nHits (Unchanged): " & $c.hits &
     "\nDiffs (Modified): " & $c.diffs & "\nIndex hits: " & $c.indexHits &
-    "\nParsed files: " & $c.analyzed & "\nCompared bytes (in / out): " &
+    "\nReused from disk: " & $c.diskHits & "\nParsed files: " & $c.analyzed & "\nCompared bytes (in / out): " &
     $c.inputBytes & " / " & $c.outputBytes
   if c.inputBytes > 0:
     let pct = (1 - c.outputBytes.float / c.inputBytes.float) * 100
@@ -180,6 +198,9 @@ proc measure*(e: Engine, original: int, output: string, kind: SourceKind) =
 
 proc prune*(e: Engine, group = "index", limit = 5000, days = 30): int =
   if group notin ["stats","index"]: fail("Invalid cache group")
+  if group=="index" and limit==0:
+    e.index.clear()
+    e.indexBytes=0
   var files: seq[(int64,string)]
   for path in walkFiles(e.project / group / "*.json"):
     if not symlinkExists(path):
@@ -191,29 +212,80 @@ proc prune*(e: Engine, group = "index", limit = 5000, days = 30): int =
       removeFile(entry[1])
       inc result
 
-proc indexFile*(e: Engine, path, text: string): seq[Symbol] =
-  let ext = path.splitFile.ext.toLowerAscii
-  let key = digest("lyra-index-3:" & $defined(lyraPortable) & ext & "\0" & text)
-  if path in e.index and e.index[path].key == key:
+proc buildIndex(lines:seq[string],ext,key:string):IndexEntry =
+  ## Locations contain identifiers and line numbers, never function bodies.
+  result=IndexEntry(key:key,items:parseSymbols(lines,ext),complete:true)
+  var count=0
+  for i,line in masked(lines,ext):
+    for word in identifiers(line):
+      if word.len>160:
+        result.complete=false
+        result.locations=default(Table[string,seq[int]])
+        return
+      let name=identifierKey(word,ext)
+      template rows:untyped = result.locations.mgetOrPut(name,@[])
+      if rows.len==0 or rows[^1]!=i+1:
+        rows.add i+1
+        inc count
+      if count>8192 or result.locations.len>2048:
+        # Oversized files use a direct reference scan instead of an incomplete index.
+        result.complete=false
+        result.locations=default(Table[string,seq[int]])
+        return
+
+proc validIndex(saved:IndexEntry,key,text:string):bool =
+  if saved==nil or saved.key!=key: return false
+  let n=text.countLines()
+  for item in saved.items:
+    if item.first<1 or item.last<item.first or item.last>n: return false
+  for rows in saved.locations.values:
+    var prior=0
+    for row in rows:
+      if row<=prior or row>n: return false
+      prior=row
+  true
+
+proc indexSource*(e: Engine, path, text: string): IndexEntry =
+  let ext=path.splitFile.ext.toLowerAscii
+  # Compare actual contents, including edits with unchanged size or mtime.
+  let key=digest("lyra-index-4:" & $defined(lyraPortable) & ext & "\0" & text)
+  if path in e.index and e.index[path].key==key:
     inc e.counts.indexHits
-    return e.index[path].items
-  let disk = e.project / "index" / (digest(path) & ".json")
-  var hit = false
-  if e.w.persist and not e.controls.privateMode and fileExists(disk) and not symlinkExists(disk):
+    return e.index[path]
+  let disk=e.project / "index" / (digest(path) & ".json")
+  if e.remembers and fileExists(disk) and not symlinkExists(disk) and not symlinkExists(disk.parentDir):
     try:
-      let saved = jsonTo(parseJson(readText(disk, MaxSource)), IndexEntry)
-      if saved.key == key:
-        result = saved.items
-        hit = true
+      let saved=jsonTo(parseJson(readText(disk,MaxSource)),IndexEntry)
+      if saved.validIndex(key,text):
+        result=saved
         inc e.counts.indexHits
+        inc e.counts.diskHits
     except CatchableError: discard
-  if not hit:
-    result = parseSymbols(text.splitLines, ext)
+  if result==nil:
+    result=buildIndex(text.splitLines,ext,key)
     inc e.counts.analyzed
-  if e.index.len >= e.w.maxFiles: e.index.clear()
-  e.index[path] = IndexEntry(key: key, items: result)
-  if e.w.persist and not e.controls.privateMode and not hit:
-    try:
-      let data = $toJson(e.index[path])
-      if data.len <= MaxSource: atomicWrite(disk, data)
-    except CatchableError: discard
+    if e.remembers and not symlinkExists(disk.parentDir) and not symlinkExists(disk):
+      try:
+        let data= $toJson(result)
+        let latest=e.readControls()
+        if data.len<=MaxSource and not latest.privateMode and latest.reload==e.controls.reload:
+          atomicWrite(disk,data)
+      except CatchableError: discard
+  let size=text.len+result.items.len*128+result.locations.len*128
+  if e.index.len>=e.w.maxFiles or e.indexBytes+size>16*1024*1024:
+    e.index.clear()
+    e.indexBytes=0
+  e.indexBytes+=size
+  e.index[path]=result
+
+proc indexFile*(e:Engine,path,text:string):seq[Symbol] =
+  e.indexSource(path,text).items
+
+proc referenceLines*(entry:IndexEntry,text,ext,symbol:string):seq[int] =
+  if entry.complete and symbol.len<=160:
+    return entry.locations.getOrDefault(identifierKey(symbol,ext))
+  for i,line in masked(text.splitLines,ext):
+    for word in identifiers(line):
+      if sameName(word,symbol,ext):
+        result.add i+1
+        break

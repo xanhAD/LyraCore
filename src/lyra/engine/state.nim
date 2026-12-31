@@ -18,7 +18,8 @@ type
     reads*, hits*, diffs*, analyzed*, indexHits*, inputBytes*, outputBytes*: int64
     mcpCalls*, mcpErrors*, lastMcpAt*: int64
     readIn*, readOut*, extractIn*, extractOut*, logIn*, logOut*: int64
-    lastTool*: string
+    lastTool*, lastVersion*: string
+    lastReplyBytes*, mcpBytes*, measuredCalls*: int64
   IndexEntry = object
     key: string
     items: seq[Symbol]
@@ -75,11 +76,15 @@ proc saveStats*(e: Engine) =
     atomicWrite(e.record, $toJson(e.counts))
   except CatchableError: discard # a read-only environment must still work
 
-proc noteMcpCall*(e: Engine, name: string, failed: bool) =
-  ## Keep only the registry name and time. Never log arguments or output.
+proc noteMcpCall*(e: Engine, name: string, failed: bool, replyBytes: int) =
+  ## Only numeric metrics, protocol tool name, timestamp and server version.
   inc e.counts.mcpCalls
   if failed: inc e.counts.mcpErrors
   e.counts.lastTool = name
+  e.counts.lastVersion = Version
+  e.counts.lastReplyBytes = replyBytes
+  e.counts.mcpBytes += replyBytes
+  inc e.counts.measuredCalls
   e.counts.lastMcpAt = (epochTime() * 1000).int64
   e.saveStats()
 
@@ -89,14 +94,29 @@ proc totals*(e: Engine): Counts =
       let record = parseJson(readText(file,4096))
       if record.kind != JObject: continue
       for field,value in fieldPairs(result):
-        when value is int64 and field != "lastMcpAt":
+        when value is int64 and field notin ["lastMcpAt","lastReplyBytes"]:
           let n = record{field}.getBiggestInt(0)
           if n > 0 and n <= high(int64)-value: value += n
       let stamp = record{"lastMcpAt"}.getBiggestInt(0)
       if stamp > result.lastMcpAt and stamp < 253402300799000'i64:
         result.lastMcpAt = stamp
         result.lastTool = record{"lastTool"}.getStr
+        result.lastVersion = record{"lastVersion"}.getStr
+        result.lastReplyBytes = max(0'i64,record{"lastReplyBytes"}.getBiggestInt(0))
     except CatchableError: discard
+
+proc since*(now, baseline: Counts): Counts =
+  ## Subtract additive counters only. The most recent response is not a sum.
+  result = now
+  if now.mcpCalls<baseline.mcpCalls or now.inputBytes<baseline.inputBytes: return
+  for field,n,b in fieldPairs(result,baseline):
+    when n is int64 and field notin ["lastMcpAt","lastReplyBytes"]:
+      n = max(0'i64, n-b)
+  if result.mcpCalls==0:
+    result.lastMcpAt=0
+    result.lastTool=""
+    result.lastVersion=""
+    result.lastReplyBytes=0
 
 proc lastCall*(c: Counts): string =
   if c.lastMcpAt == 0: return "—"

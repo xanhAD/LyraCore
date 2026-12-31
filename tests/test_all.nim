@@ -7,7 +7,7 @@ import lyra/mcp/[tools, protocol]
 from std/unicode import validateUtf8
 when defined(windows):
   from std/winlean import removeDirectoryW
-  from lyra/desktop/model import decodePrefs, number
+  from lyra/desktop/model import decodePrefs, number, App, prepareLog, jump, View
   import lyra/app/language
 
 let temp = createTempDir("lyra-tests-", "")
@@ -358,6 +358,27 @@ suite "Terminal and settings":
       check engine(true).runSmart("echo failure & exit /b 7").code == 7
     else:
       check engine(true).runSmart("echo failure && exit 7").code == 7
+  test "filter a local project log before transport, with diagnostic context":
+    let e=engine()
+    let data=toSeq(1..240).mapIt("preparing component " & $it).join("\n") &
+      "\nstep 241\nError: lỗi thử nghiệm\n  module.nim(45,12)\n" &
+      toSeq(1..240).mapIt("cleaning component " & $it).join("\n")
+    writeFile(root / "compile.log",data)
+    let focused=e.invoke("condense_log",%*{"file_path":"compile.log","focus":true}).text
+    check "step 241" in focused and "Error: lỗi thử nghiệm" in focused
+    check "module.nim(45,12)" in focused and "cleaning component 240" in focused
+    check "lines omitted" in focused and focused.len<data.len div 5
+    check validateUtf8(focused) == -1
+    check focused==e.invoke("condense_log",%*{"raw_output":data,"focus":true}).text
+    check "preparing component 160" in e.invoke("condense_log",%*{"file_path":"compile.log"}).text
+    check e.counts.logIn==3*data.len
+    removeFile(root / "compile.log")
+  test "log filter enforces workspace rules and one input":
+    let e=engine()
+    for args in [%*{},%*{"file_path":"key.pem"},%*{"file_path":"../outside.txt"},
+                 %*{"file_path":"book.txt","raw_output":"another log"}]:
+      expect ValueError: discard e.invoke("condense_log",args)
+    check summarizeLog("hello",focus=true)=="hello"
   test "timeout returns 124":
     when defined(windows):
       let run = engine(true).runSmart("ping -n 5 127.0.0.1",timeout=1)
@@ -546,6 +567,30 @@ suite "Local dashboard":
     check request("",origin="https://example.org")[0] == Http403
 
 suite "Desktop controls and client setup":
+  test "show only new calls and keep the last server metadata separate":
+    let e=newEngine(newWorkspace(root,false,false,temp / "scope"))
+    e.noteMcpCall("read_view",false,321)
+    let first=e.totals()
+    check first.lastVersion==Version and first.lastReplyBytes==321
+    check first.since(first).lastTool.len==0
+    e.noteMcpCall("symbol_context",false,440)
+    let after=e.totals()
+    let delta=after.since(first)
+    check after.measuredCalls==2 and after.mcpBytes==761
+    check delta.lastReplyBytes==440 and delta.measuredCalls==1 and delta.mcpBytes==440
+    check delta.mcpCalls==1 and delta.lastVersion==Version
+    check first.since(after).mcpCalls==1
+    check e.prune("stats",0)>0
+  when defined(windows):
+    test "log preview is transient and separate from project counters":
+      var panel:App
+      panel.jump(View.filterView)
+      panel.prepareLog("CC: build.nim\n".repeat(100) & "Error: check\n",true)
+      check panel.log.raw.len>panel.log.filtered.len and "check" in panel.log.filtered
+      check panel.stats.inputBytes==0 and panel.stats.logOut==0
+      panel.jump(View.home)
+      check panel.log.raw.len==0 and panel.log.filtered.len==0
+
   when defined(windows):
     test "English default, migration and Vietnamese number formatting":
       let prior=decodePrefs(%*{"last":"repo","reduceMotion":true,"minimizeToTray":false})

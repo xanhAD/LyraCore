@@ -41,7 +41,9 @@ proc execute*(e: Engine, op: Operation): Outcome =
     result.text = e.repoMap(root,a{"max_tokens"}.getInt(e.w.budget),
       a{"focus_files"}.getElems.mapIt(it.getStr), compact=e.w.compact and not a{"force_full"}.getBool)
   of Action.condenseLog:
-    result.text = e.filterOutput(a{"raw_output"}.getStr,a{"output_type"}.getStr("auto"))
+    let raw = if file.len>0: readText(e.w.resolve(file), 2*1024*1024)
+              else: a{"raw_output"}.getStr
+    result.text = e.filterOutput(raw,a{"output_type"}.getStr("auto"),focus=a{"focus"}.getBool)
   of Action.runTask:
     let run = e.runSmart(a{"command"}.getStr,a{"cwd"}.getStr("."),a{"timeout"}.getInt(60),
       a{"background"}.getBool)

@@ -63,10 +63,10 @@ proc descriptors(): Registry =
   register(Action.runTask,"Execute a trusted shell command. Requires explicit --allow-run at startup.",
     {"command":str("Shell command",32768),"cwd":root,"timeout":num(1,600,"Seconds, default 60"),
     "background":flag("Detach and discard output")},["command"])
-  register(Action.condenseLog,"Trim build logs and keep failures.",
-    {"raw_output":{"type":"string","maxLength":2097152},
+  register(Action.condenseLog,"Filter a project log locally. Prefer file_path over raw_output.",
+    {"file_path":file, "focus":flag("Keep diagnostics with context"), "raw_output":{"type":"string","maxLength":2097152},
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
-    ["raw_output"])
+    [])
   register(Action.projectBrief,"Ranked files and symbols.",
     {"root_path":root,"max_tokens":num(32,50000,"4 bytes/token"),
     "focus_files":{"description":"Prioritize these paths",
@@ -92,6 +92,8 @@ proc prepare*(name: string, args: JsonNode): Operation =
   if $action != name: fail("Unknown action")
   let schema = registry[action]["inputSchema"]
   if args == nil or args.kind != JObject: fail("Expected an arguments object")
+  if action == Action.condenseLog and ("file_path" in args)==("raw_output" in args):
+    fail("Choose file_path or raw_output")
   for key in schema["required"]:
     if key.getStr notin args or args[key.getStr].kind == JNull: fail("Missing " & key.getStr)
   for key,v in args:

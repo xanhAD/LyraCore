@@ -33,6 +33,8 @@ proc icon(c:Canvas,id:Action,x,y:int,col:Ink,sz=20) =
   template draw(pts:untyped) = c.shape(x,y,sz,pts,col)
   template circ(cx,cy,r:int) = c.arc(x+cx*sz div 24,y+cy*sz div 24,max(1,r*sz div 24),0,360,1.6,col)
   case id
+  of cleaner:
+    draw([(2,4),(22,4),(14,13),(14,20),(10,22),(10,13),(2,4)])
   of overview:
     for dx in [3,14]:
       for dy in [3,14]:
@@ -155,85 +157,153 @@ proc sidebar(a:var App,c:Canvas) =
   c.label(tr("Running locally","Chạy cục bộ"),57,a.height-74,140,28,14,ink,true)
   c.label("Windows  •  v" & Version,57,a.height-48,148,20,12,soft)
 
+proc scopeBar(a:var App,c:Canvas,x,y:int) =
+  c.box(x,y,228,42,panel,11,edge)
+  for i,name in [tr("All time","Tất cả"),tr("Since open","Từ lúc mở")]:
+    let id=if i==0:scopeAll else:scopeNow
+    let xx=x+4+i*110
+    let chosen=i==ord(a.sinceOpen)
+    a.zone(c,id,xx,y+4,110,34)
+    c.box(xx,y+4,110,34,a.toned(id,if chosen:teal else:panel),8)
+    c.label(name,xx,y+4,110,34,13,if chosen:accent else:sub,true,center)
+
 proc header(a:var App,c:Canvas,w:int) =
-  c.label(titles[ord(a.view)],mainX,23,w-185,43,29,ink,true)
-  c.icon(choose,mainX,72,sub,16)
-  c.label(if a.active:a.current else:tr("No project selected","Chưa chọn dự án"),mainX+24,67,w-205,24,13,sub)
-  a.button(c,choose,mainX+w-153,35,153,tr("Select project","Chọn dự án"),true,choose, h=42)
+  let scoped=a.active and a.view in {home,activity}
+  c.label(titles[ord(a.view)],mainX,23,w-(if scoped:420 else:185),43,29,ink,true)
+  if scoped: a.scopeBar(c,mainX+w-395,35)
+  if a.view==filterView:
+    c.label(tr("Strip build noise locally before sharing a log.","Lọc nội dung thừa ngay trên máy trước khi gửi log."),mainX,67,w-170,24,14,sub)
+    a.button(c,pasteLog,mainX+w-153,35,153,tr("Paste log","Dán log"),true,copyConfig,h=42)
+  else:
+    c.icon(choose,mainX,72,sub,16)
+    c.label(if a.active:a.current else:tr("No project selected","Chưa chọn dự án"),mainX+24,67,w-205,24,13,sub)
+    a.button(c,choose,mainX+w-153,35,153,tr("Select project","Chọn dự án"),true,choose,h=42)
 
-proc hero(a:var App,c:Canvas,x,y,w:int) =
-  let t=a.stats.comparison(a.bytes)
-  let grow=a.progress(a.animAt,810)
-  c.box(x,y,w,188,0xff183e39'u32,20,0xff2d554e'u32,0xff10292e'u32)
-  let cx=x+w-125
-  let cy=y+94
-  # A layered wave made of real curves, behind the animated savings dial.
-  let count = 84
-  var pts:array[85,P]
-  for j in 0..24:
-    for k in 0..count:
-      let u=k.float/count.float
-      let phase=u*7.1+float(j)*0.042+(1-grow)*1.6
-      let yy=99+31*sin(phase)+19*sin(phase*1.65)+float(j-12)*(1.1+0.64*cos(phase*1.1))
-      pts[k]=P(x:float32((x+w-420).float+413*u),y:float32(y.float+yy))
-    c.lines(pts,mix(0x003ce9cc'u32,0x537bf5cf'u32,0.27+0.72*float(j)/24),0.8)
-  c.dot(cx,cy,76,0xff123032'u32)
-  c.arc(cx,cy,65,0,360,10,0xff294c4c'u32)
-  c.arc(cx,cy,65,-90,t.percentSaved*3.6*grow,10,accent)
-  if t.percentSaved>0:
-    let angle=PI*2*t.percentSaved*grow/100-PI/2
-    let xx=cx+int(round(cos(angle)*65))
-    let yy=cy+int(round(sin(angle)*65))
-    c.dot(xx,yy,9,0x6569e4bc'u32)
-    c.dot(xx,yy,4,0xffd6fff3'u32)
-  let percent=(t.percentSaved*grow).formatFloat(ffDecimal,1).replace(".",tr(".",",")) & "%"
-  c.label(percent,cx-57,cy-32,114,39,26,ink,true,center)
-  c.label(tr("Reduction","Mức giảm"),cx-55,cy+5,110,23,13,0xffa5cbc1'u32,false,center)
-  c.label(if a.bytes: tr("Bytes saved","Byte đã tiết kiệm") else: tr("Tokens saved  ·  Estimate","Token tiết kiệm  ·  Ước tính"),x+26,y+19,w-295,26,15,0xffb7dfd4'u32,true)
+proc comparisonChart(c:Canvas,x,y,w:int,t:Comparison,grow:float,asBytes:bool) =
+  c.box(x,y,w,182,0xff193f3a'u32,19,0xff31564e'u32,0xff11272c'u32)
+  let cx=x+w*38 div 100
+  let cy=y+91
+  let label=if asBytes: tr("Bytes saved","Byte tiết kiệm") else: tr("Tokens saved","Token tiết kiệm")
+  c.label(label,x+24,y+25,cx-x-85,29,17,ink,true)
   let total=number(int64(round(t.saved.float*grow)))
-  c.label(total,x+24,y+43,w-265,71,(if total.len>13:33 elif total.len>10:40 else:52),ink,true)
-  let leftValue=if t.extra>0: tr("Extra ","Tăng ") & number(t.extra) else: number(t.input)
-  c.dot(x+30,y+134,4,0xffa3c5cc'u32)
-  c.label(if t.extra>0: tr("Overhead","Chênh lệch") else: tr("Original","Nội dung gốc"),x+43,y+121,145,24,13,0xffb4cfc8'u32)
-  c.label(leftValue,x+42,y+143,157,26,16,ink,true)
-  c.dot(x+205,y+134,4,accent)
-  c.label(tr("Returned","LyraCore trả về"),x+218,y+121,154,24,13,0xffb4cfc8'u32)
-  c.label(number(t.output),x+217,y+143,w-436,26,16,ink,true)
+  let size=if total.len>=11:23 elif total.len>8:29 elif total.len>6:36 else:48
+  c.label(total,x+22,y+53,cx-x-79,62,size,ink,true)
+  let note=if t.extra>0: "+" & number(t.extra) & tr(" extra"," tăng thêm")
+           elif asBytes: tr("Measured · UTF-8","Đã đo · UTF-8")
+           else: tr("Estimated · 4 B/token","Ước tính · 4 B/token")
+  c.label(note,x+25,y+119,cx-x-80,28,13,if t.extra>0:amber else:0xffaccebf'u32)
+  c.arc(cx,cy,51,0,360,8,0xff2d514e'u32)
+  if t.percentSaved>0:
+    c.arc(cx,cy,51,-90,t.percentSaved*3.6*grow,8,accent)
+    let theta=PI*(t.percentSaved*grow/50-0.5)
+    let dx=cx+int(round(51*cos(theta)))
+    let dy=cy+int(round(51*sin(theta)))
+    c.dot(dx,dy,8,0x5669e4bc'u32)
+    c.dot(dx,dy,3,ink)
+  let pct=(t.percentSaved*grow).formatFloat(ffDecimal,1).replace(".",tr(".",",")) & "%"
+  c.label(pct,cx-48,cy-22,96,29,if pct.len>5:18 else:21,ink,true,center)
+  c.label(tr("Saved","Đã giảm"),cx-45,cy+6,90,20,12,0xffaccebf'u32,false,center)
+  let bx=x+w div 2
+  let bw=x+w-bx-26
+  for i,n in [t.input,t.output]:
+    let ty=y+26+i*69
+    let tone=if i==0:0xff81a4b7'u32 elif t.extra>0:amber else:accent
+    c.label([tr("Original","Ban đầu"),tr("Returned","Trả về")][i],bx,ty,bw div 2,25,14,sub,true)
+    c.label(number(n),bx+bw div 3,ty,bw*2 div 3,25,15,ink,true,right)
+    c.box(bx,ty+34,bw,12,0xff284746'u32,6)
+    let fill=int(round(bw.float*grow*n.float/max(1'i64,max(t.input,t.output)).float))
+    if fill>0: c.box(bx,ty+34,fill,12,tone,min(fill div 2,6))
 
-proc statCard(c:Canvas,x,y,w:int,key:Action,title:string,value:int64,color:Ink) =
-  c.box(x,y,w,111,panel,15,edge)
-  c.box(x+16,y+16,29,29,mix(panel,color,0.12),9)
-  c.icon(key,x+21,y+21,color,19)
-  c.label(title,x+54,y+15,w-61,30,14,sub,true)
-  c.label(number(value),x+17,y+48,w-34,49,31,ink,true)
+proc statCard(c:Canvas,x,y,w:int,key:Action,title,value:string,color:Ink) =
+  c.box(x,y,w,98,panel,15,edge)
+  c.box(x+14,y+13,26,26,mix(panel,color,0.12),8)
+  c.icon(key,x+19,y+18,color,16)
+  c.label(title,x+47,y+12,w-51,28,13,sub,true)
+  c.label(value,x+15,y+44,w-24,40,if value.len>9:20 else:28,ink,true)
 
 proc overviewPage(a:var App,c:Canvas,w:int) =
   let x=mainX
-  let s=a.stats
-  a.hero(c,x,112,w)
-  let cell=(w-42) div 4
-  for i,(key,title,value,tint) in [(events,tr("MCP calls","Lượt gọi MCP"),s.mcpCalls,accent),
-      (compactSwitch,tr("File reads","Lượt đọc tệp"),s.reads,blue),(clearCache,tr("Cache hits","Dùng lại"),s.hits,lilac),
-      (statsSwitch,tr("MCP errors","Lỗi MCP"),s.mcpErrors,amber)]:
-    let ww=if i==3: w-3*(cell+14) else:cell
-    c.statCard(x+i*(cell+14),316,ww,key,title,value,tint)
-  let y=444
+  let s=a.visibleStats()
+  c.comparisonChart(x,110,w,s.comparison(a.bytes),a.progress(a.animAt,690),a.bytes)
+  let cell=(w-36) div 4
+  for i,(key,title,value,tint) in [(events,tr("MCP calls","Lượt gọi MCP"),number(s.mcpCalls),accent),
+      (compactSwitch,tr("File reads","Lượt đọc tệp"),number(s.reads),blue),
+      (clearCache,tr("Cache hits","Dùng lại"),number(s.hits),lilac),
+      (statsSwitch,tr("MCP errors","Lỗi MCP"),number(s.mcpErrors),amber)]:
+    let ww=if i==3: w-3*(cell+12) else:cell
+    c.statCard(x+i*(cell+12),306,ww,key,title,value,tint)
+  let y=418
+  let left=w*62 div 100
+  let rightX=x+left+14
+  let rw=w-left-14
   let paused=a.engine.controls.paused
   let pvt=a.engine.controls.privateMode
-  c.box(x,y,w,175,panel,16,edge)
-  c.label(tr("MCP tools","Công cụ MCP"),x+23,y+16,176,32,18,ink,true)
+  let last=a.stats
+  let old=last.lastMcpAt>0 and last.lastVersion!=Version
+  c.box(x,y,left,200,panel,16,edge)
+  c.label(tr("MCP tools","Công cụ MCP"),x+20,y+13,left-150,31,18,ink,true)
   let tone=if paused:amber else:accent
-  c.box(x+165,y+19,110,27,mix(panel,tone,0.1),13)
-  c.dot(x+181,y+32,4,tone)
-  c.label(if paused: tr("Paused","Tạm dừng") else:tr("Enabled","Cho phép"),x+193,y+18,80,28,13,tone,true)
-  c.label(if pvt:tr("Recording off • Showing saved statistics","Đã dừng ghi mới • Hiển thị số liệu đã lưu") elif s.mcpCalls==0: tr("No requests recorded yet","Chưa ghi nhận yêu cầu nào") else: tr("Latest   ","Gần nhất   ") & s.lastTool & "   ·   " & whenCalled(s.lastMcpAt),x+23,y+52,w-204,27,14,sub)
-  a.button(c,play,x+w-158,y+26,136,if paused:tr("Resume","Tiếp tục") else:tr("Pause","Tạm dừng"),false,if paused:play else:none)
-  c.box(x+22,y+95,w-44,1,edge)
-  a.button(c,connectNow,x+22,y+113,177,tr("Connect app","Kết nối ứng dụng"),false,apps)
-  a.button(c,restart,x+211,y+113,145,tr("Reload MCP","Nạp lại MCP"),false,restart)
-  a.button(c,openActivity,x+w-181,y+113,159,tr("View activity","Xem hoạt động"),false,events)
-  c.label(if a.bytes:tr("Bytes from file reads, code extracts and filtered logs.","Tổng dung lượng của các lượt đọc, trích mã và lọc log.") else:tr("Estimated at 4 UTF-8 bytes per token. Actual usage varies by model.","Ước tính theo 4 byte UTF-8 mỗi token. Số token tính phí tùy mô hình."),x+2,636,w-170,28,13,sub)
+  c.box(x+left-124,y+15,104,27,mix(panel,tone,0.1),13)
+  c.dot(x+left-109,y+28,4,tone)
+  c.label(if paused:tr("Paused","Tạm dừng") else:tr("Enabled","Cho phép"),x+left-99,y+14,77,28,13,tone,true)
+  let info=if pvt:tr("Recording off","Đã tắt thống kê")
+           elif s.lastMcpAt==0:tr("No calls recorded yet","Chưa có lượt gọi")
+           else:s.lastTool & "   ·   " & whenCalled(s.lastMcpAt)
+  c.label(info,x+21,y+50,left-42,25,14,ink,true)
+  let version=if old:tr("Last call used an older build. Restart your AI app.","Lần gọi cuối dùng bản cũ. Mở lại ứng dụng AI.")
+              elif last.lastMcpAt==0:tr("Waiting for the first MCP call.","Đang chờ lượt gọi MCP đầu tiên.")
+              else:tr("Last server   v","MCP gần nhất   v") & last.lastVersion &
+                (if s.measuredCalls==0: "" else: "   ·   " & number(s.lastReplyBytes) & tr(" B returned"," B trả về"))
+  c.label(version,x+21,y+78,left-42,27,13,if old:amber else:sub)
+  c.box(x+20,y+119,left-40,1,edge)
+  let btn=(left-54) div 3
+  a.button(c,play,x+19,y+140,btn,if paused:tr("Resume","Tiếp tục") else:tr("Pause","Tạm dừng"))
+  a.button(c,restart,x+27+btn,y+140,btn,tr("Reload","Nạp lại"),false,restart)
+  a.button(c,openActivity,x+35+2*btn,y+140,btn,tr("Activity","Hoạt động"))
+  c.box(rightX,y,rw,200,0xff1d232f'u32,16,0xff303a50'u32,0xff19202b'u32)
+  c.icon(cleaner,rightX+19,y+18,blue,22)
+  c.label(tr("Log filter","Lọc log"),rightX+48,y+13,rw-65,32,18,ink,true)
+  c.label(tr("Trim terminal output before","Rút gọn log terminal trước khi"),rightX+20,y+55,rw-36,25,14,sub)
+  c.label(tr("pasting it into your AI app.","dán vào ứng dụng AI."),rightX+20,y+79,rw-36,25,14,sub)
+  a.button(c,openFilter,rightX+20,y+139,rw-40,tr("Filter a log","Mở bộ lọc"),true,cleaner)
+  c.label(tr("Project estimates only. AI plan usage is separate.","Chỉ ước tính cho dự án. Hạn mức AI được tính riêng."),x+2,636,w-160,28,13,sub)
   a.button(c,units,x+w-137,633,137,if a.bytes:tr("Show tokens","Xem token") else:tr("Show bytes","Xem byte"),h=34)
+
+proc logPage(a:var App,c:Canvas,w:int) =
+  let x=mainX
+  if a.log.raw.len==0:
+    c.box(x,110,w,377,panel,18,edge)
+    let cx=x+w div 2
+    let progress=a.progress(a.animAt,650)
+    for i in 0..6:
+      let length=24+int((104-i*14).float*progress)
+      c.box(cx-length div 2,157+13*i,length,6,mix(blue,accent,i.float/6),3)
+    c.label(tr("Keep the errors. Skip the noise.","Giữ lại lỗi, bỏ dòng thừa."),x+16,255,w-32,50,26,ink,true,center)
+    c.label(tr("Copy your terminal output, then paste it here.","Sao chép kết quả terminal rồi dán vào đây."),x+24,308,w-48,32,16,sub,false,center)
+    a.button(c,pasteInside,cx-107,362,214,tr("Paste log   Ctrl+V","Dán log   Ctrl+V"),true,copyConfig,h=46)
+    c.label(tr("Plain text up to 2 MiB","Văn bản tối đa 2 MiB"),x+16,416,w-32,24,13,soft,false,center)
+    c.box(x,505,w,150,0xff142f30'u32,17,0xff28504b'u32)
+    c.icon(security,x+26,535,accent,30)
+    c.label(tr("Only on this device","Chỉ xử lý trên máy"),x+75,522,w-99,42,18,ink,true)
+    c.label(tr("Your clipboard is read only when you paste. Nothing is sent to an AI app.","Chỉ đọc bộ nhớ tạm khi bạn dán. Không tự gửi nội dung cho AI."),x+76,568,w-96,29,14,sub)
+    c.label(tr("Leaving this page clears the preview. Review the result before sharing.","Rời trang sẽ xóa bản xem trước. Hãy kiểm tra trước khi chia sẻ."),x+76,597,w-96,29,14,sub)
+    return
+  let stats=compareSizes(a.log.raw.len,a.log.filtered.len,a.bytes)
+  c.comparisonChart(x,110,w,stats,a.progress(a.animAt,550),a.bytes)
+  c.box(x,306,w,282,panel,16,edge)
+  c.label(tr("Filtered preview","Xem trước"),x+22,319,w-325,32,17,ink,true)
+  c.label(tr("Focus on errors","Ưu tiên lỗi"),x+w-274,319,189,32,14,sub,true,right)
+  a.toggle(c,focusLogSwitch,x+w-67,323,a.log.focus)
+  c.box(x+18,364,w-36,205,bg,11,edge)
+  for i,line in a.log.preview:
+    let lower=line.toLowerAscii
+    let col=if "error" in lower or "fail" in lower: red elif "omitted" in lower: amber else:sub
+    c.label(line,x+33,375+i*23,w-68,22,13,col,mono=true)
+  a.button(c,units,x,607,128,if a.bytes:tr("Show tokens","Xem token") else:tr("Show bytes","Xem byte"))
+  c.label(tr("Preview · up to 8 lines","Xem trước tối đa 8 dòng"),x+142,606,w-465,40,13,soft)
+  a.button(c,discardLog,x+w-302,607,106,tr("Clear","Xóa"))
+  a.button(c,copyLog,x+w-184,607,184,tr("Copy full result","Sao chép kết quả"),true,copyConfig)
+  c.label(tr("Review for secrets before sharing. This preview does not count toward project savings.","Kiểm tra thông tin nhạy cảm trước khi gửi. Bản xem trước không cộng vào thống kê."),x+1,650,w-2,24,12,sub)
 
 proc activityPage(a:var App,c:Canvas,w:int) =
   let x=mainX
@@ -243,7 +313,7 @@ proc activityPage(a:var App,c:Canvas,w:int) =
   let cols = [x+22,x+w-399,x+w-274,x+w-145]
   for j,txt in [tr("Operation","Thao tác"),tr("Original","Ban đầu"),tr("Returned","Trả về"),tr("Saved","Tiết kiệm")]:
     c.label(txt,cols[j],171,if j==0:200 else:118,26,13,sub,false,if j==0:left else:right)
-  for i,row in a.stats.breakdown(a.bytes):
+  for i,row in a.visibleStats().breakdown(a.bytes):
     let y=201+36*i
     c.box(x+22,y,w-44,1,edge)
     c.label([tr("File reads","Đọc tệp"),tr("Code extracts","Trích mã"),tr("Log filtering","Lọc log"),tr("Other","Chưa phân loại")][i],cols[0],y,181,36,14,ink)
@@ -254,15 +324,16 @@ proc activityPage(a:var App,c:Canvas,w:int) =
   c.label(tr("Recent activity","Hoạt động gần đây"),x+22,390,289,30,18,ink,true)
   if a.engine.controls.privateMode:
     c.label(tr("Recording is off","Đã tắt ghi thống kê"),x+23,432,w-46,30,14,amber)
-  elif a.recent.len==0:
+  elif a.recent.len==0 or (a.sinceOpen and a.visibleStats().mcpCalls==0):
     c.label(tr("No MCP calls recorded for this project.","Chưa có lượt gọi MCP trong dự án này."),x+23,432,w-46,30,14,sub)
   else:
     for i,event in a.recent:
-      if i>=5: break
+      if i>=5 or (a.sinceOpen and event.stamp<=a.baseline.lastMcpAt): break
       let y=429+i*37
       c.box(x+22,y,w-44,1,edge)
       c.dot(x+27,y+19,4,if event.errors>0:amber else:accent)
-      c.label(event.tool,x+42,y,w-421,37,15,ink,true,mono=true)
+      let info=event.tool & (if event.measured: "  ·  " & number(event.replyBytes) & " B" else:"")
+      c.label(info,x+42,y,w-421,37,14,ink,true,mono=true)
       c.label(if event.errors<0:tr("Latest call","Lần gọi gần nhất") else: number(event.calls) & tr((if event.calls==1:" call  ·  " else:" calls  ·  ")," lượt  ·  ") & number(event.errors) & tr((if event.errors==1:" error" else:" errors")," lỗi"),x+w-368,y,171,37,13,sub,false,right)
       c.label(whenCalled(event.stamp),x+w-182,y,155,37,14,sub,false,right)
   c.label(tr("Each row shows the last tool called during a refresh interval.","Mỗi dòng hiển thị công cụ cuối cùng trong một lần cập nhật."),x+22,622,w-44,28,13,sub)
@@ -357,7 +428,7 @@ proc draw*(a:var App,c:Canvas) =
   let slide=int(round(12*(1-a.progress(a.animAt,240))))
   c.slide(slide)
   a.header(c,w)
-  if not a.active and a.view notin {preferences,privacy}:
+  if not a.active and a.view notin {preferences,privacy,filterView}:
     c.box(mainX,112,w,500,panel,19,edge)
     for j in 0..19:
       var wave:array[100,P]
@@ -375,6 +446,7 @@ proc draw*(a:var App,c:Canvas) =
     case a.view
     of home:a.overviewPage(c,w)
     of activity:a.activityPage(c,w)
+    of filterView:a.logPage(c,w)
     of connections:a.connectPage(c,w)
     of preferences:a.preferencesPage(c,w)
     of privacy:a.privacyPage(c,w)

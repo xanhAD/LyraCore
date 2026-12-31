@@ -1,8 +1,8 @@
 # LyraCore
 
-[**Tải bản Windows x64**](https://github.com/xanhAD/LyraCore/releases/download/v0.1.0/LyraCore-0.1.0-windows-x64.zip) · [English](README.md)
+[**Tải bản 0.1.1 cho Windows x64**](https://github.com/xanhAD/LyraCore/releases/download/v0.1.1/LyraCore-0.1.1-windows-x64.zip) · [English](README.md)
 
-LyraCore giúp AI tiết kiệm token bằng cách bỏ qua các dòng mã không đổi và kết quả đã đọc. Bạn có thể xem mức tiết kiệm ước tính, tạm dừng hoặc nạp lại MCP cho từng dự án.
+LyraCore giúp AI đọc ít mã hơn. Xem mức tiết kiệm ước tính trong **Tổng quan** và dùng **Lọc log** để rút gọn kết quả terminal trước khi gửi cho AI.
 
 ## Cài đặt
 

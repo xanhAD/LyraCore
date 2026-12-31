@@ -1,8 +1,8 @@
 # LyraCore
 
-[**Download for Windows x64**](https://github.com/xanhAD/LyraCore/releases/download/v0.1.0/LyraCore-0.1.0-windows-x64.zip) · [Tiếng Việt](README.vi.md)
+[**Download 0.1.1 for Windows x64**](https://github.com/xanhAD/LyraCore/releases/download/v0.1.1/LyraCore-0.1.1-windows-x64.zip) · [Tiếng Việt](README.vi.md)
 
-LyraCore helps AI apps read less code by skipping unchanged lines and repeated results. The native Windows app shows estimated token savings and lets you pause or reload MCP for each project.
+LyraCore reduces how much code AI apps need to read. See estimated savings in **Overview** and trim terminal output in **Log filter** before sharing it.
 
 ## Get started
 

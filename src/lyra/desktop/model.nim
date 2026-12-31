@@ -2,15 +2,17 @@ import ../app/language
 import std/[os, strutils, times, jsonutils]
 import ../engine/[workspace,state]
 import ../app/[integration,clients]
+import ../app/terminal
 import native
 
 type
-  View* = enum home,activity,connections,preferences,privacy
+  View* = enum home,activity,filterView,connections,preferences,privacy
   Action* = enum
-    none,overview,events,apps,options,security,choose,swap,play,restart,refresh,
+    none,overview,events,cleaner,apps,options,security,choose,swap,play,restart,refresh,
     units,statsSwitch,compactSwitch,motionSwitch,traySwitch,loginSwitch,forget,
     clearStats,clearCache,copyConfig,copyCommand,integrate,unlink,hideWindow,
-    client0,client1,client2,client3,client4,client5,connectNow,openActivity,dataOptions,englishUI,vietnameseUI
+    client0,client1,client2,client3,client4,client5,connectNow,openActivity,dataOptions,englishUI,vietnameseUI,
+    scopeAll,scopeNow,openFilter,pasteInside,pasteLog,copyLog,discardLog,focusLogSwitch
   Zone* = object
     id*:Action
     x*,y*,w*,h*:int
@@ -18,7 +20,12 @@ type
     stamp*:int64
     tool*:string
     calls*:int64
-    errors*:int64
+    errors*,replyBytes*:int64
+    measured*:bool
+  LogBuffer* = object
+    raw*,filtered*:string
+    preview*:seq[string]
+    focus*:bool
   Prefs* = object
     last*:string
     reduceMotion*,minimizeToTray*,useVietnamese*:bool
@@ -27,7 +34,9 @@ type
     view*:View
     engine*:Engine
     prefs*:Prefs
-    stats*:Counts
+    stats*,baseline*:Counts
+    sinceOpen*:bool
+    log*:LogBuffer
     selected*:Client
     recent*:seq[Entry]
     linked*:bool
@@ -41,7 +50,7 @@ type
     width*,height*:int
     scale*:float
 
-template titles*: untyped = [tr("Overview","Tổng quan"),tr("Activity","Hoạt động"),tr("Connections","Kết nối"),tr("Settings","Cài đặt"),tr("Privacy","Quyền riêng tư")]
+template titles*: untyped = [tr("Overview","Tổng quan"),tr("Activity","Hoạt động"),tr("Log filter","Lọc log"),tr("Connections","Kết nối"),tr("Settings","Cài đặt"),tr("Privacy","Quyền riêng tư")]
 proc sc*(app:App):bool = not app.prefs.reduceMotion and app.systemMotion
 proc active*(app:App):bool = app.engine != nil
 proc current*(app:App):string = (if app.active: app.engine.w.root else: "")
@@ -76,6 +85,18 @@ proc whenCalled*(stamp:int64):string =
   let localTime=fromUnix(stamp div 1000).local
   tr(localTime.format("MMM d  HH:mm:ss"),localTime.format("dd/MM  HH:mm:ss"))
 
+proc visibleStats*(a:App):Counts =
+  if a.sinceOpen: a.stats.since(a.baseline) else: a.stats
+
+proc prepareLog*(a:var App,text:string,focus:bool) =
+  if text.len==0: fail(tr("Copy a text log first.","Hãy sao chép log văn bản trước."))
+  if text.len>2*1024*1024: fail(tr("Paste up to 2 MiB of text.","Chỉ nhận tối đa 2 MiB văn bản."))
+  var buf=LogBuffer(raw:text,focus:focus,filtered:summarizeLog(text,focus=focus))
+  for line in buf.filtered.splitLines:
+    if line.len>0: buf.preview.add prefix(line,300)
+    if buf.preview.len==8: break
+  a.log=buf
+
 proc wired*(a:App):bool
 proc stamp(path:string):Time =
   try: result=getLastModificationTime(path)
@@ -93,11 +114,13 @@ proc inspect*(a:var App,force=false):bool =
   a.engine.controls=next
   let c=a.engine.totals()
   result = a.stats!=c or before!=next
-  if c.mcpCalls<a.stats.mcpCalls or c.lastMcpAt<a.stats.lastMcpAt: a.recent.setLen(0)
+  if c.mcpCalls<a.stats.mcpCalls or c.lastMcpAt<a.stats.lastMcpAt:
+    a.recent.setLen(0)
+    a.baseline=Counts()
   if c.lastMcpAt>0 and (c.lastMcpAt!=a.stats.lastMcpAt or c.mcpCalls!=a.stats.mcpCalls):
     let diff=if a.stats.lastMcpAt==0: 1'i64 else: max(1'i64,c.mcpCalls-a.stats.mcpCalls)
     let errors=if a.stats.lastMcpAt==0: -1'i64 else: max(0'i64,c.mcpErrors-a.stats.mcpErrors)
-    a.recent.insert(Entry(stamp:c.lastMcpAt,tool:c.lastTool,calls:diff,errors:errors))
+    a.recent.insert(Entry(stamp:c.lastMcpAt,tool:c.lastTool,calls:diff,errors:errors,replyBytes:c.lastReplyBytes,measured:c.lastVersion.len>0))
     if a.recent.len>8: a.recent.setLen(8)
   a.stats=c
 
@@ -107,10 +130,13 @@ proc selectProject*(a:var App,path:string,remember=true) =
   if not localFolder(w.root): fail(tr("The project must be on a local drive.","Dự án cần nằm trên ổ đĩa cục bộ."))
   let e=newEngine(w)
   a.engine=e
+  a.log=LogBuffer()
+  a.sinceOpen=false
   a.stats=Counts()
   a.recent.setLen(0)
   a.linked=a.wired()
   discard a.inspect(true)
+  a.baseline=a.stats
   if remember:
     a.prefs.last=w.root
     a.persist()
@@ -181,6 +207,7 @@ proc hit*(a:App,x,y:int):Action =
     if x>=z.x and x<z.x+z.w and y>=z.y and y<z.y+z.h: return z.id
 
 proc jump*(a:var App,v:View) =
+  if a.view==filterView and v!=filterView: a.log=LogBuffer()
   a.oldNav=ord(a.view)
   a.view=v
   if v==connections: a.linked=a.wired()

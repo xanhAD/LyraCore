@@ -75,6 +75,27 @@ proc command(id:Action) =
       raise
     vietnamese=app.prefs.useVietnamese
     app.mark(tr("Language set to English","Đã chọn tiếng Việt"))
+  of scopeAll,scopeNow:
+    app.sinceOpen=id==scopeNow
+    app.animAt=GetTickCount64()
+    app.oldNav=ord(app.view)
+  of openFilter: app.jump(filterView)
+  of pasteLog,pasteInside:
+    app.prepareLog(pastedLog(app.win),true)
+    app.animAt=GetTickCount64()
+    app.oldNav=ord(app.view)
+  of focusLogSwitch:
+    if app.log.raw.len>0:
+      app.prepareLog(app.log.raw,not app.log.focus)
+      app.toggled=id
+      app.switchAt=GetTickCount64()
+  of copyLog:
+    if app.log.filtered.len>0:
+      copyText(app.win,app.log.filtered)
+      app.mark(tr("Filtered log copied","Đã sao chép log rút gọn"))
+  of discardLog:
+    app.log=LogBuffer()
+    app.focus=none
   of choose,swap: changeProject(pickFolder(app.win))
   of connectNow: app.jump(connections)
   of openActivity: app.jump(activity)
@@ -219,7 +240,9 @@ proc perWindow(w:H,msg:U,wp,lp:int):int =
     of 116: command(refresh)
     of 79:
       if GetKeyState(17)<0: command(choose)
-    of 49..53:
+    of 86:
+      if app.view==filterView and GetKeyState(17)<0: command(pasteLog)
+    of 49..54:
       if GetKeyState(17)<0: app.jump(View(wp-49))
     else: discard
     animate()
@@ -311,6 +334,8 @@ proc run() =
       app.height=710
       for v in View:
         app.view=v
+        if v==filterView and "--sample" in args:
+          app.prepareLog("CC: main.nim\n[OK] workspace opened\n".repeat(160) & "Error: unknown field status\n  src/report.nim(54, 9)\n[FAILED] compile",true)
         let c=canvas(target,1060,710,1)
         app.draw(c)
         c.present(target,getAppDir() / ($v & ".png"))

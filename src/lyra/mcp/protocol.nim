@@ -46,7 +46,7 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
     var reply: tuple[text:string, failed:bool]
     try: reply = e.execute(op)
     except CatchableError as ex: reply = (capped(ex.msg,2048),true)
-    e.noteMcpCall($op.action,reply.failed)
+    e.noteMcpCall($op.action,reply.failed,reply.text.len)
     answer = %*{"content":[{"type":"text","text":reply.text}],"isError":reply.failed}
   of "resources/templates/list": answer["resourceTemplates"] = newJArray()
   of "resources/list":

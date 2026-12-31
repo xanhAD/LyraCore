@@ -20,7 +20,37 @@ proc cleanText(s: string): string =
     for c in result.mitems:
       if ord(c) >= 128: c = '?'
 
-proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false): string =
+proc diagnostic(line:string):bool =
+  let s=line.toLowerAscii
+  "error" in s or "fail" in s or "panic" in s or "exception" in s or
+    "traceback" in s or "warning" in s or "fatal" in s or "assert" in s or
+    "mismatch" in s
+
+proc focusLog(raw:string):string =
+  ## Opt-in focus keeps the header, final summary and context around failures.
+  if raw.len<=1600: return raw
+  let lines=raw.splitLines
+  var through=1
+  var next=0
+  var found=false
+  for i,line in lines:
+    if diagnostic(line):
+      found=true
+      through=max(through,i+5)
+      let start=max(next,i-2)
+      if start>next: result.add "[... " & $(start-next) & " lines omitted ...]\n"
+      next=start
+    if i>=lines.len-4 or i<=through:
+      if next<i and next>through:
+        result.add "[... " & $(i-next) & " lines omitted ...]\n"
+        next=i
+      while next<=i:
+        result.add lines[next] & "\n"
+        inc next
+  if not found or result.len>=raw.len: result=raw
+
+proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
+                   focus = false): string =
   let raw = cleanText(text)
   let lines = raw.splitLines
   var previous = ""
@@ -32,9 +62,7 @@ proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false): stri
       repeats = 0
   for line in lines:
     let lowered = strutils.strip(line).toLowerAscii
-    let error = "error" in lowered or "fail" in lowered or "panic" in lowered or
-      "exception" in lowered or "traceback" in lowered or "warning" in lowered or
-      "fatal" in lowered or "assert" in lowered or "mismatch" in lowered
+    let error = diagnostic(lowered)
     if error: context = 8
     if not failed and context == 0 and mode != "generic":
       let test = mode in ["auto","pytest","cargo","nim","npm"] and
@@ -57,11 +85,15 @@ proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false): stri
       previous = line
   flushRepeats()
   if noise > 0: result.add "[omitted " & $noise & " build/pass lines]\n"
-  if not e.w.compact or result.len >= raw.len: result = raw
+  if not compact or result.len >= raw.len: result = raw
+  if focus and compact: result=focusLog(result)
   if result.len > 65536:
     var pos = result.len - 32768
     while pos < result.len and (ord(result[pos]) and 0xc0) == 0x80: inc pos
     result = prefix(result,32768) & "\n[large log: middle omitted]\n" & result[pos..^1]
+
+proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false, focus = false): string =
+  result = summarizeLog(text,mode,failed,e.w.compact,focus)
   e.measure(text.len, result, logs)
 
 proc available(p: Process): bool =

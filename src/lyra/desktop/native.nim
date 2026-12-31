@@ -86,6 +86,7 @@ proc SetProcessDpiAwarenessContext*(ctx:H):I {.discardable.}
 proc GetDpiForSystem*():U
 proc GetDpiForWindow*(w:H):U
 proc OpenClipboard(w:H):I
+proc GetClipboardData(format:U):H
 proc EmptyClipboard():I
 proc CloseClipboard():I
 proc SetClipboardData(format:U,mem:H):H
@@ -99,6 +100,7 @@ proc PostMessageW*(w:H,msg:U,a,b:int):I {.discardable.}
 {.push stdcall, importc, dynlib:"kernel32.dll".}
 proc GetModuleHandleW*(name:H):H
 proc GetTickCount64*():uint64
+proc GlobalSize(h:H):int
 proc GlobalAlloc(flags:U,n:int):H
 proc GlobalLock(h:H):H
 proc GlobalUnlock(h:H):I
@@ -129,6 +131,23 @@ proc notify*(win,icon:H,add:bool):bool =
   var tray = Tray(size:sizeof(Tray).U,win:win,id:1,flags:7,callback:0x8042,icon:icon)
   for i,c in "LyraCore Desktop": tray.tip[i] = uint16(c)
   Shell_NotifyIconW((if add: 0'u32 else: 2'u32), addr tray) != 0
+
+proc pastedLog*(w:H):string =
+  ## Direct paste only. No hooks, monitoring or background clipboard reads.
+  if OpenClipboard(w)==0: raiseOSError(osLastError())
+  defer: discard CloseClipboard()
+  let mem=GetClipboardData(13)
+  if mem==nil: return ""
+  let size=GlobalSize(mem)
+  if size<2: return ""
+  if size>4*1024*1024+2: raise newException(IOError,tr("Use a shorter log.","Hãy dán đoạn log ngắn hơn."))
+  let data=GlobalLock(mem)
+  if data==nil: raiseOSError(osLastError())
+  defer: discard GlobalUnlock(mem)
+  let chars=cast[ptr UncheckedArray[uint16]](data)
+  for i in 0..<(size div 2):
+    if chars[i]==0: return $cast[WideCString](data)
+  raise newException(IOError,tr("Invalid clipboard text.","Văn bản trong bộ nhớ tạm bị lỗi."))
 
 proc copyText*(w:H,text:string) =
   let wide = newWideCString(text)

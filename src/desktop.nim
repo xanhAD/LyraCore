@@ -237,6 +237,13 @@ proc command(id:Action) =
       SetCursor(LoadCursorW(nil,cast[H](32514)))
       try: app.install(remove)
       finally: SetCursor(LoadCursorW(nil,cast[H](32512)))
+      if not remove and app.selected in FilterClients and not app.hooked[ord(app.selected)]:
+        if alert(tr("Also filter simple builds and tests for this project? Review the hook in your AI app.",
+                    "Tự lọc log build và test đơn giản cho dự án này? Hãy xem lại hook trong ứng dụng AI.") &
+                  "\n\n" & app.selected.hookPath(app.current),true):
+          app.selected.configureHook(app.current,cli(),true)
+          app.checkClients()
+          app.mark(tr("Filter configured. Review the hook in your AI app.","Đã cấu hình. Xem lại hook trong ứng dụng AI."))
   else: discard
   if app.toast.len>0: SetTimer(app.win,Dismiss,3000,nil)
   animate()

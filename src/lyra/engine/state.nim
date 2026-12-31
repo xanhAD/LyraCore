@@ -18,7 +18,7 @@ type
     reads*, hits*, diffs*, analyzed*, indexHits*, inputBytes*, outputBytes*: int64
     mcpCalls*, mcpErrors*, lastMcpAt*: int64
     readIn*, readOut*, extractIn*, extractOut*, logIn*, logOut*: int64
-    diskHits*, repeatedReads*, mcpTokens*, tokenSamples*: int64
+    diskHits*, repeatedReads*, mcpTokens*, tokenSamples*, filteredRuns*: int64
     readTin*, readTout*, extractTin*, extractTout*, logTin*, logTout*: int64
     lastTool*, lastVersion*: string
     lastReplyBytes*, mcpBytes*, measuredCalls*: int64
@@ -116,6 +116,7 @@ proc saveStats*(e: Engine) =
       e.record=e.project / "stats" / (revision() & ".json")
     e.bucket=stamp
     let record=toJson(e.counts.since(e.bucketBase))
+    record["comparisonVersion"]= %2
     record["client"]= %e.slot
     record["hour"]= %stamp
     atomicWrite(e.record,$record)
@@ -143,10 +144,16 @@ proc noteMcpCall*(e: Engine, name: string, failed: bool, replyBytes: int, tokens
   e.saveStats()
 
 proc addRecord(c:var Counts,record:JsonNode) =
+  # 0.2.0 counted a whole file for the first page or one named symbol.
+  # Preserve activity history without importing those comparisons.
+  let incompatible=record{"comparisonVersion"}.getInt<2 and record{"tokenSamples"}.getBiggestInt>0
   for field,value in fieldPairs(c):
     when value is int64 and field notin ["lastMcpAt","lastReplyBytes"]:
-      let n=record{field}.getBiggestInt(0)
-      if n>0 and n<=high(int64)-value: value+=n
+      const isComparison=field in ["tokenSamples","readTin","readTout","extractTin","extractTout","logTin","logTout",
+                     "inputBytes","outputBytes","readIn","readOut","extractIn","extractOut","logIn","logOut"]
+      if not (isComparison and incompatible):
+        let n=record{field}.getBiggestInt(0)
+        if n>0 and n<=high(int64)-value: value+=n
   let stamp=record{"lastMcpAt"}.getBiggestInt(0)
   if stamp>c.lastMcpAt and stamp<253402300799000'i64:
     c.lastMcpAt=stamp
@@ -236,6 +243,7 @@ proc stats*(c: Counts): string =
     "\nDiffs (Modified): " & $c.diffs & "\nIndex hits: " & $c.indexHits &
     "\nReused from disk: " & $c.diskHits & "\nParsed files: " & $c.analyzed & "\nCompared bytes (in / out): " &
     $c.inputBytes & " / " & $c.outputBytes
+  if c.filteredRuns>0: result.add "\nFiltered builds: " & $c.filteredRuns
   if c.inputBytes > 0:
     let pct = (1 - c.outputBytes.float / c.inputBytes.float) * 100
     result.add "\nByte reduction: " & pct.formatFloat(ffDecimal, 1) & "%"
@@ -243,6 +251,7 @@ proc stats*(c: Counts): string =
   let t = c.comparison()
   if c.tokenSamples>0:
     result.add "\no200k_base in/out/saved: " & $t.input & "/" & $t.output & "/" & $t.saved
+    if t.extra>0: result.add "\nExtra tokens: " & $t.extra
     return
   result.add "\nEstimated tokens (in / out): " & $t.input & " / " & $t.output &
     "\nEstimated tokens saved: " & $t.saved & " (" &
@@ -252,7 +261,7 @@ proc stats*(c: Counts): string =
 proc measure*(e: Engine, original: int, output: string, kind: SourceKind, raw="") =
   if raw.len==original and not e.controls.privateMode:
     let before=tokenCount(raw)
-    let after=tokenCount(output)
+    let after=if output==raw:before else:tokenCount(output)
     inc e.counts.tokenSamples
     case kind
     of reading: e.counts.readTin+=before; e.counts.readTout+=after

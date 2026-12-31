@@ -20,16 +20,16 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   update --check              Check GitHub for a newer stable Windows build
   count                       Count o200k_base text tokens from stdin
   focus "task keywords"       Rank relevant project code
-  hooks on|off --client ID    Configure build filtering for codex, cursor or claude-code
+  hooks on|off|status --client ID  Project build filter (codex, cursor, claude-code)
   filter [mode]               Filter log data from stdin
-  run COMMAND                 Run an explicit shell command, retain exit status
+  run COMMAND                 Run a shell command, retain exit status (600s)
   status | stats              Inspect settings or accumulated local counters
   web [port]                  Replace the local dashboard on this port (default 4242)
   ui [port]                   Same dashboard with a free port by default
   memory [on|off]             Reuse the project symbol index between local sessions
   cache-prune [limit] [days]  Prune the optional persistent index
   clean [--stats|--cache]     Clear project counters or index (default both)
-  setup [PROJECT]             Connect Codex and configure this project once
+  setup [PROJECT] [--filter-builds]  Connect once and optionally filter builds
   setup [PROJECT] --client ID Register with cursor, vscode, claude or claude-code
   on | off                    Add/remove the managed AGENTS.md section
   output [on|off]             Get/set compact mode in lyracore.json
@@ -45,7 +45,7 @@ proc main() =
   var root = "."
   var clientId = ""
   var inputs: seq[string]
-  var persist, allowRun, hasRoot: bool
+  var persist, allowRun, hasRoot, filterBuilds: bool
   var i = 0
   while i < args.len:
     let arg = args[i]
@@ -59,6 +59,7 @@ proc main() =
       if i >= args.len: fail("Missing --root directory")
       root = args[i]
       hasRoot = true
+    of "--filter-builds": filterBuilds=true
     of "--persist": persist = true
     of "--allow-run": allowRun = true
     of "--help","-h","help":
@@ -87,18 +88,26 @@ proc main() =
       if apply: atomicWrite(updatePath(),$(%*{"status":answer}))
       echo answer
       return
+  if filterBuilds and cmd!="setup": fail("--filter-builds is a setup option")
   if cmd=="hook":
     try:
       if inputs.len!=2: return
       let c=parseEnum[Client](inputs[1])
       let req=parseJson(stdin.readAll())
-      echo rewriteBuild(c,req,getAppFilename())
+      let plan=rewriteBuild(c,req,getAppFilename())
+      if plan.len>0:
+        let cwd=req{"cwd"}.getStr(getCurrentDir())
+        let context=newEngine(newWorkspace(cwd))
+        if context.controls.paused or not context.w.compact:
+          echo "{}"
+          return
+      echo plan
     except CatchableError: echo "{}"
     return
   if cmd=="count":
     echo tokenCount(stdin.readAll())
     return
-  if clientId.len > 0 and cmd notin ["setup","client-config","hooks"]: fail("Use --client with setup, hooks or client-config")
+  if clientId.len > 0 and cmd notin ["setup","client-config","hooks","run"]: fail("Use --client with setup, hooks or client-config")
   let client = case clientId
     of "": (if cmd == "setup": codex else: generic)
     of "cursor": cursor
@@ -108,6 +117,8 @@ proc main() =
     of "codex": codex
     of "generic": generic
     else: fail("Unknown MCP client")
+  if (filterBuilds or cmd=="hooks" or (cmd=="run" and clientId.len>0)) and client notin FilterClients:
+    fail("Build filtering needs --client codex, cursor or claude-code")
   if cmd == "setup":
     if inputs.len > 2 or (inputs.len == 2 and (hasRoot or inputs[1].startsWith("-"))):
       fail("Usage: lyracore setup [PROJECT]")
@@ -144,15 +155,24 @@ proc main() =
   of "search": call("search_text",%*{"query":arg(1)})
   of "focus": call("task_context",%*{"query":arg(1)})
   of "hooks":
-    if inputs.len!=2 or arg(1) notin ["on","off"]: fail("Use hooks on|off --client ID")
-    client.configureHook(w.root,getAppFilename(),arg(1)=="on")
-    echo "Build hook: ",arg(1)
+    if inputs.len!=2 or arg(1) notin ["on","off","status"]: fail("Use hooks on|off|status --client ID")
+    if arg(1)!="status": client.configureHook(w.root,getAppFilename(),arg(1)=="on")
+    let active=client.containsHook(w.root,getAppFilename())
+    echo "Build hook: ",(if active:"configured" else:"off")
+    if active:
+      echo "Filtered builds recorded: ",e.reportData().apps[ord(client)].filteredRuns
+      if client==codex: echo "Review the project hook in Codex before its first run."
   of "filter": call("condense_log",%*{"raw_output":stdin.readAll,
       "output_type":if inputs.len>1: arg(1) else: "auto"})
   of "run":
     discard arg(1)
     let shell = if inputs.len == 2: arg(1) else: quoteShellCommand(inputs[1..^1])
-    let run = e.runSmart(shell)
+    if clientId.len>0:
+      e.slot=ord(client)
+      inc e.counts.filteredRuns
+    # Wrapped builds retain their host's timeout. The MCP run_task cap
+    # remains separate, including its requirement for explicit --allow-run.
+    let run=e.runSmart(shell,timeout=(if clientId.len>0:0 else:600))
     e.saveStats()
     echo run.output
     quit(run.code)
@@ -183,6 +203,9 @@ proc main() =
     else:
       discard client.updateConfig(w.root,getAppFilename())
       echo "MCP configuration: ",client.configFile(w.root)
+    if filterBuilds:
+      client.configureHook(w.root,getAppFilename(),true)
+      echo "Build filter configured. Review the hook and reopen the AI client."
   of "on","off":
     w.rules(cmd=="on")
     echo "Project rules ", cmd

@@ -423,6 +423,7 @@ suite "Terminal and settings":
     let run = engine(true).runSmart("echo tested")
     check run.code == 0
     check "tested" in run.output
+    check engine(true).runSmart("echo managed",timeout=0).code==0
     when defined(windows):
       check engine(true).runSmart("echo failure & exit /b 7").code == 7
     else:
@@ -439,7 +440,7 @@ suite "Terminal and settings":
     check "lines omitted" in focused and focused.len<data.len div 5
     check validateUtf8(focused) == -1
     check focused==e.invoke("condense_log",%*{"raw_output":data,"focus":true}).text
-    check "preparing component 160" in e.invoke("condense_log",%*{"file_path":"compile.log"}).text
+    check "preparing component 160" in e.invoke("condense_log",%*{"file_path":"compile.log","force_full":true}).text
     check e.counts.logIn==3*data.len
     removeFile(root / "compile.log")
   test "log filter enforces workspace rules and one input":
@@ -549,10 +550,10 @@ suite "Token estimates":
   test "actual operations update only the matching counters":
     let e = engine()
     discard e.readSmart("book.txt",1,2)
-    discard e.invoke("outline_file",%*{"file_path":"src/hello.nim"})
+    let outline=e.invoke("outline_file",%*{"file_path":"src/hello.nim"}).text
     discard e.filterOutput("test\n".repeat(20))
     let c = e.counts
-    check c.readIn > 0 and c.extractIn == source.len and c.logIn > 0
+    check c.readIn > 0 and c.extractIn == outline.len and c.logIn > 0
     check c.readIn + c.extractIn + c.logIn == c.inputBytes
     check c.readOut + c.extractOut + c.logOut == c.outputBytes
     check c.breakdown()[3].input == 0
@@ -658,7 +659,7 @@ suite "Local token counts, project hooks and MCP activity":
       if c==clients.cursor: request["tool_name"]= %"Shell"
       let response=c.rewriteBuild(request,exe)
       let input=if c==clients.cursor:response["updated_input"] else:response["hookSpecificOutput"]["updatedInput"]
-      check " run nimble -y test" in input["command"].getStr
+      check (" --client " & c.filterId & " run nimble -y test") in input["command"].getStr
       check input["timeout"].getInt==5000
       request["tool_input"]=input
       check c.rewriteBuild(request,exe).len==0
@@ -716,6 +717,124 @@ suite "Local token counts, project hooks and MCP activity":
       check readFile(cli)=="old cli" and readFile(gui)=="old gui"
       installBundle(dir,blob,version,checksum(blob))
       check readFile(cli)=="MZcli" and readFile(gui)=="MZgui"
+
+suite "Comparable payloads and shared response budgets":
+  test "implicit first page and continuations charge only the selected source":
+    let e=engine()
+    let data=readFile(root / "book.txt")
+    let first=e.readSmart("book.txt")
+    let last=e.readSmart("book.txt",81)
+    check e.counts.readIn==data.len
+    check e.counts.readTout==tokenCount(first)+tokenCount(last)
+    check e.counts.comparison().saved==0
+    let opening=engine()
+    let one=opening.invoke("open_definition",%*{"file_path":"lib.py","symbol_name":"greet"})
+    check opening.counts.extractTin==tokenCount(one.text)
+    check opening.counts.comparison().saved==0
+    let q=opening.readSmart("book.txt",query="Line 86")
+    check opening.counts.readTin==tokenCount(q)
+
+  test "a discovery call always contributes its actual reply":
+    for (name,args) in [("task_context",%*{"query":"helloWorld"}),("search_text",%*{"query":"helloWorld"}),
+                      ("project_brief",%*{}),("symbol_context",%*{"symbol_name":"helloWorld"}),
+                      ("list_paths",%*{}),("trace_name",%*{"symbol_name":"helloWorld"}),
+                      ("locate_name",%*{"query":"helloWorld"}),("outline_file",%*{"file_path":"lib.py"})]:
+      let e=engine()
+      let reply=e.invoke(name,args).text
+      check e.counts.tokenSamples==1
+      check e.counts.extractTin==tokenCount(reply) and e.counts.extractTout==tokenCount(reply)
+      check e.counts.comparison().saved==0
+
+  test "read limits preserve UTF-8, pagination and unseen code":
+    let e=engine()
+    let p=root / "token-page.txt"
+    let lines=toSeq(1..60).mapIt("Dữ liệu thử nghiệm 🙂 " & $it)
+    writeFile(p,lines.join("\n"))
+    let first=e.invoke("read_view",%*{"file_path":"token-page.txt","max_tokens":68}).text
+    check validateUtf8(first) == -1 and tokenCount(first)<=68
+    check "start_line=" in first and "Dữ liệu" in first
+    let next=first.split("start_line=")[1].split({',',']'})[0].parseInt
+    check "[CACHED]" in e.invoke("read_view",%*{"file_path":"token-page.txt","max_tokens":68}).text
+    let second=e.readSmart(p,next,next)
+    check lines[next-1] in second
+    let full=e.invoke("read_view",%*{"file_path":"token-page.txt","force_full":true}).text
+    check full==lines.join("\n")
+    removeFile(p)
+
+  test "small discovery budgets do not poison the uncovered range":
+    let e=engine()
+    let p=root / "rangesLive.nim"
+    let code="proc taskNeedle*() =\n" & toSeq(1..8).mapIt("  echo \"sample text " & $it & "\"").join("\n")
+    writeFile(p,code)
+    let short=e.invoke("task_context",%*{"query":"taskNeedle","max_tokens":32}).text
+    check tokenCount(short)<=32 and "force_full" in short
+    check "sample text 8" in e.readSmart(p,1,9)
+    expect ValueError: discard e.invoke("search_text",%*{"query":"echo","max_tokens":31})
+    removeFile(p)
+
+  test "different tools share delivered bodies, never stale versions or partial snippets":
+    let e=engine()
+    let p=root / "joined.nim"
+    let code="proc sharedRoute*() =\n  echo \"route implementation with details and some additional code\"\n  echo \"this is a different line\"\n"
+    writeFile(p,code)
+    let first=e.invoke("task_context",%*{"query":"sharedRoute"}).text
+    check "route implementation" in first
+    let args= %*{"symbol_name":"sharedRoute","include_body":true}
+    let reused=e.invoke("symbol_context",args).text
+    check "[CACHED]" in reused and "Uses" in reused
+    check "[CACHED]" in e.invoke("open_definition",%*{"file_path":"joined.nim","symbol_name":"sharedRoute"}).text
+    args["force_full"]= %true
+    check "route implementation" in e.invoke("symbol_context",args).text
+    let other=engine()
+    discard other.readSmart(p,1,3)
+    check "[CACHED]" in other.invoke("task_context",%*{"query":"sharedRoute"}).text
+    writeFile(p,code.replace("route implementation","fresh implementation"))
+    check "fresh implementation" in e.invoke("task_context",%*{"query":"sharedRoute"}).text
+    writeFile(p,code & "  echo 1\n".repeat(15) & "  echo \"last hidden row\"\n")
+    discard e.invoke("task_context",%*{"query":"sharedRoute"})
+    check "last hidden row" in e.readSmart(p,19,19)
+    removeFile(p)
+
+  test "search and reference hits share excerpts but preserve original source and edits":
+    let e=engine()
+    let p=root / "rowtest.nim"
+    let raw="  discard markForTest(111, 222, 333, 444, 555, 666, 777, 888, 999, 1000, 1234, 5678)\n"
+    writeFile(p,raw)
+    let search= %*{"query":"markForTest"}
+    check "5678" in e.invoke("search_text",search).text
+    let trace= %*{"symbol_name":"markForTest"}
+    check "[CACHED]" in e.invoke("trace_name",trace).text
+    check "5678" in e.readSmart(p,1,1)
+    trace["force_full"]= %true
+    check "5678" in e.invoke("trace_name",trace).text
+    writeFile(p,raw.replace("5678","9012"))
+    check "9012" in e.invoke("search_text",search).text
+    removeFile(p)
+
+  test "log budgets keep a failure and support explicit recovery":
+    let e=engine()
+    let raw=toSeq(1..500).mapIt("step " & $it).join("\n") & "\nError: damaged input\n" & "more lines\n".repeat(300)
+    let args= %*{"raw_output":raw,"max_tokens":64}
+    let reply=e.invoke("condense_log",args).text
+    check tokenCount(reply)<=64 and "Error: damaged input" in reply
+    check e.counts.logTout==tokenCount(reply)
+    args["force_full"]= %true
+    check "step 400" in e.invoke("condense_log",args).text
+    let cli=engine(true)
+    let cmd=cli.runSmart("echo ok")
+    check cli.counts.logTout==tokenCount(cmd.output)
+
+  test "old overcounted comparisons stay out of the new totals without dropping history":
+    let e=newEngine(newWorkspace(root,false,false,temp / "v2-metrics"))
+    atomicWrite(e.project / "stats" / "legacy.json",
+      """{"client":0,"readTin":10000,"readTout":1,"tokenSamples":1,"mcpCalls":6,"mcpTokens":93,"inputBytes":99}""")
+    e.slot=0
+    e.measure(11,"hello",reading,"hello world")
+    e.saveStats()
+    let d=e.reportData()
+    check d.total.comparison().saved==1 and d.total.inputBytes==11
+    check d.apps[0].mcpCalls==6 and d.apps[0].mcpTokens==93
+    check d.total.tokenSamples==1
 
 suite "Local dashboard":
   test "relaunch reclaims the same port for a different project with an open client":

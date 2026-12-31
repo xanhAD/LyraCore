@@ -221,7 +221,7 @@ proc comparisonChart(c:Canvas,x,y,w:int,t:Comparison,grow:float,asBytes:bool,leg
   for i,n in [t.input,t.output]:
     let ty=y+26+i*69
     let tone=if i==0:tone(0xff507488'u32,0xff81a4b7'u32) elif t.extra>0:amber else:accent
-    c.label([tr("Original","Ban đầu"),tr("Returned","Trả về")][i],bx,ty,bw div 2,25,14,sub,true)
+    c.label([tr("Before","Trước lọc"),tr("Returned","Trả về")][i],bx,ty,bw div 2,25,14,sub,true)
     c.label(number(n),bx+bw div 3,ty,bw*2 div 3,25,15,ink,true,right)
     c.box(bx,ty+34,bw,12,tone(0xffc2dedb'u32,0xff284746'u32),6)
     let fill=int(round(bw.float*grow*n.float/max(1'i64,max(t.input,t.output)).float))
@@ -470,7 +470,11 @@ proc connectPage(a:var App,c:Canvas,w:int) =
     if a.linked: a.button(c,unlink,x+194,545,165,if sel==codex:tr("Remove rules","Gỡ hướng dẫn") else:tr("Disconnect","Gỡ cấu hình"))
     a.button(c,copyConfig,x+(if a.linked:371 else:194),545,193,if sel==codex:tr("Copy command","Sao chép lệnh") else:tr("Copy JSON","Sao chép JSON"),false,copyConfig)
   if sel in {codex,cursor,claudeCode}:
-    a.row(c,hookSwitch,x,592,w,tr("Filter builds and tests","Lọc log build và test"),tr("Project hook · restart the client after saving","Hook cho dự án · mở lại ứng dụng sau khi lưu"),a.hooked[ord(sel)])
+    let runs=a.data.apps[ord(sel)].filteredRuns
+    let hint=if not a.hooked[ord(sel)]:tr("Enable for this project only","Chỉ bật cho dự án này")
+             elif runs==0:tr("Configured · review the hook in your AI app","Đã cấu hình · xem lại hook trong ứng dụng AI")
+             else:number(runs) & tr(" commands filtered for this project"," lệnh đã lọc trong dự án")
+    a.row(c,hookSwitch,x,592,w,tr("Filter builds and tests","Lọc log build và test"),hint,a.hooked[ord(sel)])
   else:
     c.label(if manual:tr("Your client must support running a local MCP server.","Ứng dụng cần hỗ trợ chạy máy chủ cục bộ.") elif sel==claudeDesktop:tr("Applies to this Windows account. Restart Claude after saving.","Cấu hình áp dụng cho tài khoản Windows này. Mở lại Claude sau khi lưu.") else:tr("After saving, reopen the project or start a new chat.","Sau khi lưu, mở lại dự án hoặc bắt đầu phiên trò chuyện mới."),x+23,600,w-46,36,14,sub)
 

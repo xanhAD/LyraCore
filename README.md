@@ -1,6 +1,6 @@
 # LyraCore
 
-[**Download for Windows x64 · 0.2.0**](https://github.com/xanhAD/LyraCore/releases/download/v0.2.0/LyraCore-0.2.0-windows-x64.zip) · [Tiếng Việt](README.vi.md)
+[**Download for Windows x64 · 0.2.1**](https://github.com/xanhAD/LyraCore/releases/download/v0.2.1/LyraCore-0.2.1-windows-x64.zip) · [Tiếng Việt](README.vi.md)
 
 LyraCore helps AI apps read relevant code and skip repeated text. **Overview** shows which MCP clients are connected, how often they call LyraCore and how many tokens it returns.
 
@@ -12,9 +12,9 @@ LyraCore helps AI apps read relevant code and skip repeated text. **Overview** s
 
 Use your AI app normally. It decides when to call MCP. **Connected** indicates an open session. The **Calls** column shows actual tool use. You can close Desktop.
 
-For automatic build log filtering, turn on **Connections → Filter builds and tests** per project in compatible versions of Codex, Cursor or Claude Code. Restart the client and review its hook permissions. For manual use, run `lyracore run npm test` or paste text into **Log filter**.
+For automatic filtering of simple builds and tests, enable **Connections → Filter builds and tests** in a supported Codex, Cursor or Claude Code project. Review the hook in your client. The counter shows how often the wrapper ran. From a terminal, use `lyracore setup --filter-builds` for Codex.
 
-**Activity** shows local `o200k_base` text counts. Savings compare measured input with returned text. Your AI plan has separate usage limits. Older estimates are labeled and excluded from new token totals.
+**Activity** compares requested pages, results and logs with the text returned, using the local `o200k_base` tokenizer. Earlier 0.2.0 savings are excluded. Your AI plan has separate usage limits. Use `max_tokens` to narrow a response, or `force_full` to restore omitted code.
 
 No telemetry. Your AI app receives requested results and may send them to its provider. GitHub update checks are optional and off by default.
 

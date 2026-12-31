@@ -47,6 +47,8 @@ proc descriptors(): Registry =
         "additionalProperties":false},
       "annotations":{"readOnlyHint":tool != Action.runTask,
                      "openWorldHint":tool == Action.runTask}}
+    if tool in CachedTools + {Action.readView,Action.condenseLog} - {Action.projectBrief}:
+      result[tool]["inputSchema"]["properties"]["max_tokens"]=num(32,50000,"")
     if tool in CachedTools:
       result[tool]["inputSchema"]["properties"]["force_full"] = %*{"type":"boolean"}
   register(Action.readView,"Read a symbol, query or 1-based lines.",
@@ -65,7 +67,7 @@ proc descriptors(): Registry =
     {"command":str("Shell command",32768),"cwd":root,"timeout":num(1,600,"Seconds, default 60"),
     "background":flag("Detach and discard output")},["command"])
   register(Action.condenseLog,"Filter a project log locally. Prefer file_path over raw_output.",
-    {"file_path":file, "focus":flag("Keep diagnostics with context"), "raw_output":{"type":"string","maxLength":2097152},
+    {"file_path":file, "force_full":{"type":"boolean"}, "focus":flag("Keep diagnostics with context"), "raw_output":{"type":"string","maxLength":2097152},
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
     [])
   register(Action.projectBrief,"Ranked files and symbols.",

@@ -83,7 +83,7 @@ proc findSymbol*(e: Engine, query: string, root = ".", exact = false, limit = 15
   result.add r.summary
 
 proc search*(e: Engine, q: string, root = ".", limit = 25,
-             references = true, sensitive = true): string =
+             references = true, sensitive = true, parts:ptr seq[Fragment]=nil): string =
   if q.len == 0: fail("Empty query")
   var r: Report
   var count = 0
@@ -93,10 +93,17 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
     let refs=if references: e.indexSource(path,text).referenceLines(text,ext,q) else: @[]
     if references and refs.len==0: continue
     let lines=text.splitLines
+    var stamp:FileStamp
     template emitRow(row:int) =
       inc count
       let prefix=if firstHit or not e.w.compact: name & ":" else: "  "
-      result.add prefix & $row & "  " & capped(lines[row-1].strip,320) & "\n"
+      result.add prefix & $row & "  "
+      let start=result.len
+      result.add capped(lines[row-1].strip,320)
+      if parts!=nil:
+        if firstHit: stamp=fileVersion(text)
+        parts[].add Fragment(path:path,stamp:stamp,first:row,last:row,start:start,stop:result.len,excerpt:true)
+      result.add '\n'
       firstHit=false
       if count>=limit:
         result.add "[result limit reached]"
@@ -111,10 +118,12 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
   result.add r.summary
 
 proc traceContext*(e: Engine, symbol, root: string, limit: int,
-    includeBody=false, force=false): string =
+    includeBody=false, force=false, parts:ptr seq[Fragment]=nil): string =
   ## Resolve declaration and use sites against one snapshot per file.
   var report: Report
   var defs,uses: seq[string]
+  var hits:seq[Fragment]
+  var offset=0
   var candidate: tuple[path,name,text:string, first,last:int]
   var matches=0
   var more = false
@@ -137,16 +146,32 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
     if refs.len==0: continue
     let lines=text.splitLines
     var firstUse=true
+    let stamp=fileVersion(text)
     for row in refs:
       if row notin 1..lines.len or row in declared: continue
       if uses.len>=limit:
         more=true
         break
       let prefix=if firstUse or not e.w.compact: name & ":" else: "  "
-      uses.add prefix & $row & "  " & capped(lines[row-1].strip,300)
+      let label=prefix & $row & "  "
+      uses.add label & capped(lines[row-1].strip,300)
+      if parts!=nil:
+        hits.add Fragment(path:path,stamp:stamp,first:row,last:row,start:offset+label.len,
+          stop:offset+uses[^1].len,excerpt:true)
+      offset+=uses[^1].len+1
       firstUse=false
   let refs=if uses.len>0: uses.join("\n") else: "(none)"
   let suffix=(if more: "\n[results limited]" else: "") & report.summary
+  template appendUses(head:string):string =
+    block:
+      let lead=head
+      if parts!=nil:
+        for hit in hits:
+          var item=hit
+          item.start+=lead.len
+          item.stop+=lead.len
+          parts[].add item
+      lead & refs & suffix
   # Never guess between overloads, even when max_results hides a candidate.
   if includeBody and matches==1:
     let lines=candidate.text.splitLines
@@ -155,14 +180,18 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
     if first>=1 and last>=first and last<=lines.len:
       let header=candidate.name & ":" & $first & "-" & $last & "\n"
       let body=lines[first-1..last-1].join("\n")
-      let answer=header & body & "\nUses\n" & refs & suffix
-      if answer.len <= (if e.w.compact and not force: CompactBytes else: MaxReply):
-        if e.w.compact:
-          discard e.views.recordRange(candidate.path,fileVersion(candidate.text),first,last)
-        return answer
-      return header & "[Body too large. Use read_view on this range or force_full.]\nUses\n" & refs & suffix
-  result = "Definitions\n" & (if defs.len > 0: defs.join("\n") else: "(none)") &
-    "\nUsage candidates\n" & refs & suffix
+      let lead=header & body & "\nUses\n"
+      if lead.len+refs.len+suffix.len <= (if e.w.compact and not force: CompactBytes else: MaxReply):
+        let stamp=fileVersion(candidate.text)
+        if parts!=nil:
+          parts[].add Fragment(path:candidate.path,stamp:stamp,first:first,last:last,
+            start:header.len,stop:header.len+body.len)
+        elif e.w.compact:
+          discard e.views.recordRange(candidate.path,stamp,first,last)
+        return appendUses(lead)
+      return appendUses(header & "[Body too large. Use read_view on this range or force_full.]\nUses\n")
+  result=appendUses("Definitions\n" & (if defs.len>0:defs.join("\n") else:"(none)") &
+    "\nUsage candidates\n")
 
 proc rankModules(files: var seq[Module]) =
   ## Score distinct callers and direct neighbors of a pinned file exactly once.
@@ -259,9 +288,9 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
       else: hi=mid
     result=fit
 
-proc taskContext*(e:Engine,query,root:string,limit:int):string =
+proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=nil):string =
   ## Local lexical ranking. Never execute the task or send a prompt elsewhere.
-  type Match=tuple[score:int,label:string,body:string]
+  type Match=tuple[score:int,label:string,body:string,part:Fragment]
   var terms:seq[string]
   for token in identifiers(query.toLowerAscii):
     if token.len in 2..96 and token notin terms and token notin
@@ -278,6 +307,7 @@ proc taskContext*(e:Engine,query,root:string,limit:int):string =
     let entry=e.indexSource(path,text)
     let filename=name.toLowerAscii
     var lines:seq[string]
+    var stamp:FileStamp
     for sym in entry.items:
       let ident=sym.name.toLowerAscii
       let signature=sym.signature.toLowerAscii
@@ -288,14 +318,26 @@ proc taskContext*(e:Engine,query,root:string,limit:int):string =
         elif term in signature: score+=5
         if term in filename: inc score
       if score==0 or (best.len>=limit and score<=best[^1].score): continue
-      if lines.len==0: lines=text.splitLines
+      if lines.len==0:
+        lines=text.splitLines
+        stamp=fileVersion(text)
       if sym.first<1 or sym.first>lines.len: continue
       let last=min(min(lines.len,sym.last),sym.first+8)
-      let content=capped(lines[sym.first-1..last-1].join("\n"),570)
+      let raw=lines[sym.first-1..last-1].join("\n")
+      let content=capped(raw,570)
+      let part=Fragment(path:path,stamp:stamp,first:sym.first,last:last,
+        stop:(if raw.len==content.len:raw.len else:0))
       best.add (score,name & ":" & $sym.first & "-" & $sym.last,content &
-        (if last<sym.last: "\n[…]" else: ""))
+        (if last<sym.last: "\n[…]" else: ""),part)
       best.sort(order)
       if best.len>limit: best.setLen(limit)
-  for item in best: result.add item.label & "\n" & item.body & "\n"
+  for item in best:
+    result.add item.label & "\n"
+    if parts!=nil and item.part.stop>0:
+      var part=item.part
+      part.start=result.len
+      part.stop+=part.start
+      parts[].add part
+    result.add item.body & "\n"
   if best.len==0: result="No matching declarations. Try search_text."
   result.add report.summary

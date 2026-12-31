@@ -3,6 +3,14 @@ import std/[os,strutils]
 import ../engine/workspace
 import clients
 
+const FilterClients* = {codex,cursor,claudeCode}
+proc filterId*(client:Client):string =
+  case client
+  of codex: "codex"
+  of cursor: "cursor"
+  of claudeCode: "claude-code"
+  else: fail("Build filtering needs codex, cursor or claude-code")
+
 proc hookPath*(client:Client,root:string):string =
   case client
   of codex: root / ".codex" / "hooks.json"
@@ -85,6 +93,7 @@ proc buildCommand(cmd:string):bool =
   case words[0]
   of "nimble": sub in ["test","build","check"] or
     (sub=="-y" and words.len>=3 and words[2] in ["test","build","check"])
+  of "nim": sub in ["check","c","cpp","js"]
   of "cargo": sub in ["test","check","build","clippy"]
   of "npm","pnpm","yarn": sub in ["test","build"] or
     (sub=="run" and words.len>=3 and words[2] in ["test","build","lint"])
@@ -95,21 +104,21 @@ proc buildCommand(cmd:string):bool =
 
 proc rewriteBuild*(c:Client,request:JsonNode,exe:string):JsonNode =
   result=newJObject()
-  if c notin {codex,cursor,claudeCode}: return
+  if c notin FilterClients: return
   if request{"hook_event_name"}.getStr(c.key)!=c.key: return
   if request{"tool_name"}.getStr!=(if c==cursor:"Shell" else:"Bash"): return
   let input=request{"tool_input"}
   let cmd=input{"command"}.getStr
   if not buildCommand(cmd) or input{"run_in_background"}.getBool or
       input{"dangerouslyDisableSandbox"}.getBool: return
-  if "sandbox_permissions" in input or "justification" in input: return
+  if "sandbox_permissions" in input or "justification" in input or "additional_permissions" in input: return
   discard c.hookCommand(exe)
   let target=exe.replace('\\','/')
   var prefix="\"" & target & "\""
   when defined(windows):
     if c==codex: prefix="& '" & target.replace("'","''") & "'"
   let updated=input.copy()
-  updated["command"]= %(prefix & " run " & cmd)
+  updated["command"]= %(prefix & " --client " & c.filterId & " run " & cmd)
   if c==cursor: return %*{"permission":"allow","updated_input":updated}
   let response= %*{"hookEventName":"PreToolUse","updatedInput":updated}
   if c==codex: response["permissionDecision"]= %"allow"

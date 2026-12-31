@@ -1,5 +1,5 @@
 import std/[os, osproc, streams, strutils, times, monotimes, unicode]
-import ../engine/[workspace, state]
+import ../engine/[workspace, state, budget]
 when not defined(windows):
   import std/posix
 
@@ -91,16 +91,47 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
     result.add "]\n"
   if not compact or result.len >= raw.len: result = raw
   if focus and compact: result=focusLog(result)
+  if result.len > 65536 and compact:
+    let focused=focusLog(result)
+    if focused.len<result.len: result=focused
   if result.len > 65536:
     var pos = result.len - 32768
     while pos < result.len and (ord(result[pos]) and 0xc0) == 0x80: inc pos
     result = prefix(result,32768) & "\n[large log: middle omitted]\n" & result[pos..^1]
 
-proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false, focus = false): string =
-  result = summarizeLog(text,mode,failed,e.w.compact,focus)
-  e.measure(text.len, result, logs,text)
+proc logPreview(text:string,limit:int,canRestore:bool):string =
+  if text.fits(limit): return text
+  let note=if canRestore:"\n[Log preview. Use force_full=true.]" else:"\n[Log preview. Rerun without filtering for full output.]"
+  let rows=text.splitLines
+  var pivot= -1
+  for i,line in rows:
+    if not diagnostic(line): continue
+    let lower=line.toLowerAscii
+    if pivot<0: pivot=i
+    if "error" in lower or "fatal" in lower or "panic" in lower or "[failed]" in lower:
+      pivot=i
+      break
+  if pivot<0:
+    # Keep the last summary even on a very noisy successful build.
+    var tail=rows.high
+    while tail>0 and rows[tail].len==0: dec tail
+    let last=rows[tail]
+    if last.len<256 and (note & "\n" & last).fits(limit):
+      return fitText(text,limit,note & "\n" & last)
+    return fitText(text,limit,note)
+  let slice=rows[pivot..min(rows.high,pivot+30)].join("\n")
+  result=fitText(slice,limit,note)
+  if result==slice:
+    result=fitText(slice & note,limit,note)
 
-proc commandOutput*(e:Engine,log:string,code:int):string =
+proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false, focus = false,
+                   maxTokens=LogBudget, force=false, lead=""): string =
+  let compact=e.w.compact and not force
+  let body=summarizeLog(text,mode,failed,compact,focus)
+  result=lead & (if compact:logPreview(body,maxTokens,lead.len==0) else:body)
+  e.measure(text.len,result,logs,text)
+
+proc commandOutput*(e:Engine,log:string,code:int,lead=""):string =
   ## Reduce build/test output at the process boundary, before transport.
   ## Apply diagnostic focus only to failed commands and recognizable build logs.
   var build=false
@@ -116,7 +147,8 @@ proc commandOutput*(e:Engine,log:string,code:int):string =
     if build and failures: break
   # Unknown failures can contain the only useful diagnostic. Leave them intact.
   let protect=code!=0 and not failures
-  result=e.filterOutput(log,failed=protect,focus=failures and (code!=0 or build))
+  result=e.filterOutput(log,failed=protect,focus=failures and (code!=0 or build),
+    maxTokens=(if build or failures:LogBudget else:0),lead=lead)
 
 proc available(p: Process): bool =
   when defined(windows): p.hasData
@@ -163,7 +195,7 @@ proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
   let channel = p.outputStream
   const cap = 1024*1024
   while true:
-    if getMonoTime() >= deadline:
+    if timeout>0 and getMonoTime() >= deadline:
       p.stopTree()
       result.code = 124
       break
@@ -183,5 +215,5 @@ proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
     sleep(5)
   if total > 2*cap: log.add "\n[capture limit reached]\n"
   log.add tail[max(0,tail.len-cap)..^1]
-  result.output = (if result.code == 124: "[timeout] " else: "") &
-    "[exit " & $result.code & "]\n" & e.commandOutput(log,result.code)
+  let lead=(if result.code==124:"[timeout] " else:"") & "[exit " & $result.code & "]\n"
+  result.output=e.commandOutput(log,result.code,lead)

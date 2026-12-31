@@ -25,6 +25,7 @@ type
     spans: seq[Span]
   ViewStore* = object
     ranges: Table[string, Coverage]
+    excerpts: Table[string, SecureHash]
     clock: Deque[string]
     journal: Table[string,Snapshot]
     used: int
@@ -94,3 +95,36 @@ proc recordRange*(store: var ViewStore, path: string, version: SecureHash, first
   if not inserted: merged.add (lo,hi)
   if merged.len > 32: merged = @[(first,last)]
   store.ranges[path] = Coverage(version:version,spans:merged)
+
+type
+  FileStamp* = SecureHash
+  Fragment* = object
+    ## Half-open byte offsets in a generated reply. No source is stored here.
+    path*:string
+    stamp*:FileStamp
+    first*,last*,start*,stop*:int
+    excerpt*:bool
+
+proc overlaps*(store:ViewStore,path:string,version:FileStamp,first,last:int):seq[Span] =
+  let current=store.ranges.getOrDefault(path)
+  if current.version!=version: return
+  for span in current.spans:
+    if span.first<=last and span.last>=first:
+      result.add (max(first,span.first),min(last,span.last))
+
+proc delivered*(store:ViewStore,part:Fragment):bool =
+  let prior=store.overlaps(part.path,part.stamp,part.first,part.last)
+  prior.len==1 and prior[0]==(part.first,part.last)
+
+proc seenExcerpt*(store:ViewStore,part:Fragment,body:string):bool =
+  let key=part.path & ":" & $part.first
+  store.excerpts.hasKey(key) and store.excerpts[key]==secureHash(body)
+
+proc remember*(store:var ViewStore,part:Fragment,body:string) =
+  if part.excerpt:
+    # A stripped search hit is useful for a second search, never proof that
+    # a complete source line (including indentation) has been delivered.
+    if store.excerpts.len>=512: store.excerpts.clear()
+    store.excerpts[part.path & ":" & $part.first]=secureHash(body)
+  else:
+    discard store.recordRange(part.path,part.stamp,part.first,part.last)

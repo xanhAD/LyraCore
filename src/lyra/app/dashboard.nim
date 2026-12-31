@@ -132,7 +132,7 @@ proc page*(c: Counts, project: string, asBytes = false): string =
     if c.tokenSamples>0:
       result.add "Đếm bằng o200k_base cho dữ liệu mới. Hạn mức AI được tính riêng. "
     else: result.add "Ước tính 1 token ≈ " & $BytesPerToken & " byte UTF-8. Số token tính phí tùy mô hình. "
-  result.add "So sánh toàn bộ tệp hoặc log với phần trả về qua CLI và MCP. " &
+  result.add "So sánh đoạn được yêu cầu, kết quả tra cứu hoặc log gốc với phần thực sự trả về. " &
     "Cập nhật mỗi 10 giây · " & now().format("HH:mm:ss") &
     """</p><a href="/api/status">Xem JSON ↗</a></footer></main></body></html>"""
 

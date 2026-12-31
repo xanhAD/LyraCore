@@ -1,5 +1,5 @@
 import std/[os, strutils, parseutils]
-import ../engine/[workspace, state, views]
+import ../engine/[workspace, state, views, budget]
 import symbols
 
 proc shielded*(path: string): bool =
@@ -117,7 +117,7 @@ proc compactPage(lines: seq[string], first,last: int, seen: seq[Span]): string =
   if seen.len>0: result.add "[force_full to restore]\n"
   if last<lines.len: result.add "[next: start_line=" & $(last+1) & "]"
 
-proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
+proc readRanges(e: Engine, path,text,ranges:string, force:bool, limit:int): string =
   ## One file snapshot, up to eight ordered ranges. No intervening lines.
   let lines=text.splitLines
   let count=lines.len-ord(lines.len>1 and lines[^1].len==0 and text.endsWith('\n'))
@@ -132,7 +132,10 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
         (spans.len>0 and spans[^1].last>=first):
       fail("Use up to 8 ordered, non-overlapping ranges within the file")
     spans.add (first,last)
-    if result.len>0: result.add '\n'
+    if result.len>0:
+      result.add '\n'
+      raw.add '\n'
+      inc original
     result.add "L" & $first & (if last>first: "-" & $last else: "") & "\n"
     for i in first..last:
       if i>first: result.add '\n'
@@ -143,8 +146,11 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
       if result.len>MaxReply: fail("Response too large. Select fewer lines")
   inc e.counts.reads
   if e.w.compact:
-    if not force and result.len>CompactBytes:
-      result=compactReply(result)
+    if not force and not result.fits(limit):
+      result=fitText(result,limit)
+      # Undelivered lines are neither cache hits nor savings.
+      e.measure(result.len,result,reading,result)
+      return
     else:
       let version=fileVersion(text)
       var seen=true
@@ -159,7 +165,8 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
   e.measure(original,result,reading,raw)
 
 proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
-    force = false, query = "", symbol = "", occurrence = 0, kind = reading, ranges = ""): string =
+    force = false, query = "", symbol = "", occurrence = 0, kind = reading, ranges = "", maxTokens=ReadBudget): string =
+  let limit=if force or not e.w.compact:0 else:maxTokens
   var path = file
   var a = startLine
   var b = endLine
@@ -170,19 +177,21 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   let sliced = a != 0 or b != 0
   if ord(sliced)+ord(symbol.len > 0)+ord(query.len > 0)+ord(ranges.len > 0)>1:
     fail("Choose one of range, symbol or query")
-  if ranges.len>0: return e.readRanges(resolved,text,ranges,force)
+  if ranges.len>0: return e.readRanges(resolved,text,ranges,force,limit)
   var key = $(%*[resolved, a,b,query,symbol,occurrence])
   var view, shorter: string
   var reused = false
-  var original = text.len
-  var baseline=text
-  if query.len > 0: view = lookup(text, query)
+  var baseline:string
+  if query.len > 0:
+    view = lookup(text, query)
+    baseline=view
   elif symbol.len > 0:
     if text.len > MaxSource: fail("Source exceeds 1 MiB. Select a line range")
     let selection = symbolSelection(text,ext,symbol,occurrence,e.indexFile(resolved,text))
     view = selection.body
+    baseline=view
     # Definitions and line ranges share a snapshot, even across MCP tools.
-    if e.w.compact and selection.ranges.len in 1..16 and (force or view.len<=CompactBytes) and view.len < MaxReply:
+    if e.w.compact and selection.ranges.len in 1..16 and view.fits(limit) and view.len < MaxReply:
       let snapshot = fileVersion(text)
       var locations = ""
       reused=true
@@ -194,10 +203,12 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   elif shielded(path) and not (force or sliced):
     view = "[Shielded] " & path.extractFilename & " (" & $text.len &
       " bytes). Use query, a line range or force_full."
+    baseline=view
   elif force and not sliced:
     if text.len > MaxReply: fail("Response too large. Request a line range or symbol")
     if shielded(path) or text.count('\n') >= e.w.pageSize: key.add "/full"
     view = text
+    baseline=text
     if e.w.compact:
       let last=max(1,text.count('\n')+ord(not text.endsWith('\n')))
       discard e.views.recordRange(resolved,fileVersion(text),1,last)
@@ -220,30 +231,46 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
         if size>CompactBytes-160 and i>a:
           b=i-1
           break
-    if sliced or b < lines.len:
-      view = "Lines " & $a & "-" & $b & " of " & $lines.len & "\n" & numbered(lines,a,b)
-      if b < lines.len: view.add "[next: start_line=" & $(b+1) & ", end_line=" &
+    let stamp=fileVersion(text)
+    # Select a complete page before mutating the shared coverage cache.
+    # With no explicit range the first page still represents just lines a..b.
+    # The same request always selects the same page, even after cache hits.
+    # Grow to the largest complete prefix within the budget, including hints.
+    if compact and b>a and (sliced or b<lines.len or not text.fits(limit)):
+      if not compactPage(lines,a,b,@[]).fits(limit):
+        var lo=a
+        var hi=b-1
+        while lo<hi:
+          let mid=lo+(hi-lo+1) div 2
+          if compactPage(lines,a,mid,@[]).fits(limit): lo=mid
+          else: hi=mid-1
+        b=lo
+    if sliced or b<lines.len:
+      view="Lines " & $a & "-" & $b & " of " & $lines.len & "\n" & numbered(lines,a,b)
+      if b<lines.len: view.add "[next: start_line=" & $(b+1) & ", end_line=" &
           $min(lines.len,b+e.w.pageSize) & "]"
-    else: view = text
-    # A requested slice is compared against that slice, never the whole file.
-    if sliced:
       baseline=lines[a-1..b-1].join("\n")
-      original=baseline.len
-    if e.w.compact and view.len < MaxReply and
-        (force or view.len<=CompactBytes or b>a):
-      let seen=e.views.recordRange(resolved,fileVersion(text),a,b)
-      if not force and (seen.len>0 or (b-a>=10 and (sliced or b<lines.len))):
+      if (not sliced or endLine==0) and (b<lines.len or text.endsWith('\n')): baseline.add '\n'
+    else:
+      baseline=text
+      view=text
+    if compact:
+      let seen=e.views.overlaps(resolved,stamp,a,b)
+      if seen.len>0 or ((sliced or b<lines.len) and (b-a>=10 or not view.fits(limit))):
         shorter=compactPage(lines,a,b,seen)
         reused=seen.len>0
-        if shorter.len>CompactBytes and b>a:
+        if not shorter.fits(limit):
           shorter=compactPage(lines,a,b,@[])
           reused=false
+    if e.w.compact and view.len<=MaxReply and
+        (view.fits(limit) or (shorter.len>0 and shorter.fits(limit))):
+      discard e.views.recordRange(resolved,stamp,a,b)
+    key.add "/" & $b
   if kind==reading: inc e.counts.reads
-  if e.w.compact and not force and view.len>CompactBytes and
-      (shorter.len==0 or shorter.len>CompactBytes):
+  if not view.fits(limit) and (shorter.len==0 or not shorter.fits(limit)):
     # Never diff an incomplete preview or mistake an omitted line for a hit.
-    result=compactReply(view)
-    e.measure(original,result,kind,baseline)
+    result=fitText(view,limit)
+    e.measure(result.len,result,kind,result)
     return
   view = capped(view)
   let previous = e.views.observe(key,view)
@@ -255,13 +282,14 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
       if view.len >= note.len: result = note
       elif view.len >= 8: result = "[CACHED]"
     else:
-      if shorter.len > 0 and shorter.len < view.len:
+      if shorter.len>0 and shorter.fits(limit) and (shorter.len<view.len or not view.fits(limit)):
         result=shorter
       if previous.status == edited:
         let patch = diff(previous.before, view)
-        if patch.len < result.len:
+        if patch.len < result.len and patch.fits(limit):
           result=patch
           inc e.counts.diffs
       if reused and result==shorter: inc e.counts.hits
   if previous.status==identical or reused: inc e.counts.repeatedReads
-  e.measure(original, result, kind,baseline)
+  if not result.fits(limit): result=fitText(result,limit)
+  e.measure(baseline.len,result,kind,baseline)

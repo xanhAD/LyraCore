@@ -1,7 +1,9 @@
 import std/[os, strutils]
 import lyra/engine/[workspace, state]
 import lyra/mcp/[tools, protocol]
-import lyra/app/[integration, terminal, dashboard, clients]
+import lyra/app/[integration, terminal, dashboard, clients, hooks]
+import lyra/engine/tokenizer
+when defined(windows): import lyra/app/updates
 
 const Help = "LyraCore " & Version & """  •  local code navigation for MCP
 Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
@@ -15,6 +17,10 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   symbol PATH NAME [index]    Print a definition or a specific overload
   find NAME | refs NAME       Find definitions or code references
   context NAME | search TEXT  Inspect a symbol or find literal text
+  update --check              Check GitHub for a newer stable Windows build
+  count                       Count o200k_base text tokens from stdin
+  focus "task keywords"       Rank relevant project code
+  hooks on|off --client ID    Configure build filtering for codex, cursor or claude-code
   filter [mode]               Filter log data from stdin
   run COMMAND                 Run an explicit shell command, retain exit status
   status | stats              Inspect settings or accumulated local counters
@@ -73,7 +79,26 @@ proc main() =
       else: inputs.add arg
     inc i
   let cmd = if inputs.len > 0: inputs[0] else: "mcp"
-  if clientId.len > 0 and cmd notin ["setup","client-config"]: fail("Use --client with setup or client-config")
+  when defined(windows):
+    if cmd=="update":
+      if inputs.len!=2 or inputs[1] notin ["--check","--apply"]: fail("Usage: lyracore update --check")
+      let apply=inputs[1]=="--apply"
+      let answer=checkRelease(apply)
+      if apply: atomicWrite(updatePath(),$(%*{"status":answer}))
+      echo answer
+      return
+  if cmd=="hook":
+    try:
+      if inputs.len!=2: return
+      let c=parseEnum[Client](inputs[1])
+      let req=parseJson(stdin.readAll())
+      echo rewriteBuild(c,req,getAppFilename())
+    except CatchableError: echo "{}"
+    return
+  if cmd=="count":
+    echo tokenCount(stdin.readAll())
+    return
+  if clientId.len > 0 and cmd notin ["setup","client-config","hooks"]: fail("Use --client with setup, hooks or client-config")
   let client = case clientId
     of "": (if cmd == "setup": codex else: generic)
     of "cursor": cursor
@@ -117,6 +142,11 @@ proc main() =
   of "refs": call("trace_name",%*{"symbol_name":arg(1)})
   of "context": call("symbol_context",%*{"symbol_name":arg(1)})
   of "search": call("search_text",%*{"query":arg(1)})
+  of "focus": call("task_context",%*{"query":arg(1)})
+  of "hooks":
+    if inputs.len!=2 or arg(1) notin ["on","off"]: fail("Use hooks on|off --client ID")
+    client.configureHook(w.root,getAppFilename(),arg(1)=="on")
+    echo "Build hook: ",arg(1)
   of "filter": call("condense_log",%*{"raw_output":stdin.readAll,
       "output_type":if inputs.len>1: arg(1) else: "auto"})
   of "run":

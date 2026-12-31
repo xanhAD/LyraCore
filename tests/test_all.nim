@@ -1,14 +1,14 @@
 import std/[os, strutils, unittest, osproc, streams, tempfiles, sequtils, httpclient]
 import std/net
-import lyra/engine/[workspace, state, views]
+import lyra/engine/[workspace, state, views, sessions, tokenizer]
 import lyra/analysis/[symbols, reader, repository]
-import lyra/app/[terminal, integration, dashboard, clients]
+import lyra/app/[terminal, integration, dashboard, clients, hooks]
 import lyra/mcp/[tools, protocol]
 from std/unicode import validateUtf8
 when defined(windows):
   from std/winlean import removeDirectoryW
   from lyra/desktop/model import decodePrefs, number, App, prepareLog, jump, View
-  import lyra/app/language
+  import lyra/app/[language,updates]
 
 let temp = createTempDir("lyra-tests-", "")
 let root = temp / "project with spaces"
@@ -323,7 +323,7 @@ suite "Definitions, evidence and ranking":
   test "focus and hard byte budget":
     let e = engine()
     let m = e.repoMap(budget=48,focus = @["lib.py"])
-    check m.len <= 192
+    check m.len <= 192 and tokenCount(m)<=48
     check m.splitLines[1] == "lib.py"
     check "hello.nim" in e.repoMap("src")
     check "lib.py" notin e.repoMap("src")
@@ -562,6 +562,161 @@ suite "Token estimates":
     check "&lt;script&gt;" in html and "A&amp;B" in html
     check "<script>" notin html
 
+suite "Local token counts, project hooks and MCP activity":
+  test "o200k_base handles Unicode, runs of whitespace and code":
+    check tokenCount("")==0
+    check tokenCount("hello world")==2
+    check tokenCount("hello, world!")==4
+    check tokenCount("こんにちは")==1
+    check tokenCount("🙂")==1
+    check tokenCount(" ".repeat(128))==1
+    check tokenCount("123456789")==3
+    check tokenCount("a".repeat(128))==16
+
+  test "new comparisons use only counted samples and label the dashboard":
+    let e=engine()
+    e.measure(400,"old",reading)
+    e.measure(11,"hello",reading,"hello world")
+    let counts=e.counts
+    check counts.comparison().input==2
+    check counts.comparison().saved==1
+    check counts.comparison(true).input==411
+    check counts.breakdown()[0].output==1
+    let data=status(counts,"sample")
+    check not data["estimated"].getBool
+    check data["tokenizer"].getStr=="o200k_base"
+    check "o200k_base" in page(counts,"sample")
+
+  test "task selection ranks exact symbols with bounded snippets":
+    let e=engine()
+    let answer=e.invoke("task_context",%*{"query":"fix helloWorld","max_results":1})
+    check "hello.nim:" in answer.text and "proc helloWorld" in answer.text
+    check answer.text.count("hello.nim:")==1 and "lib.py" notin answer.text
+    check "No matching" in e.taskContext("unmatchedXYZ",".",3)
+    expect ValueError: discard e.taskContext("  ",".",3)
+
+  test "repeated reads recorded separately from total hits":
+    let e=engine()
+    discard e.readSmart("lib.py",1,3)
+    check e.counts.repeatedReads==0
+    discard e.readSmart("lib.py",1,3)
+    check e.counts.repeatedReads==1 and e.counts.reads==2
+
+  test "multiple clients, unknown apps and partial legacy stats":
+    let dir=temp / "metrics"
+    let a=newEngine(newWorkspace(root,false,false,dir))
+    let b=newEngine(newWorkspace(root,false,false,dir))
+    for i,name in ["Codex Desktop","Cursor","VSCode","claude-ai","Claude Code","custom"]:
+      check clientSlot(name)==i
+    discard a.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_cli_rs"}}})
+    check a.slot==0
+    b.slot=4
+    a.startBucket()
+    a.noteMcpCall("read_view",false,7,3)
+    a.noteMcpCall("read_view",false,12,4)
+    b.noteMcpCall("outline_file",true,3,1)
+    let file=a.project / "stats" / "old.json"
+    writeFile(file,"""{"mcpCalls":5,"inputBytes":400}""")
+    let d=a.reportData()
+    check d.total.mcpCalls==8 and d.total.mcpErrors==1
+    check d.apps[0].mcpTokens==7 and d.apps[4].mcpTokens==1
+    check d.hours[^1]==8 and d.days[^1]==8
+    check d.apps[0].mcpCalls==2
+    check d.apps[5].mcpCalls==0
+    a.bucket-=1
+    a.startBucket()
+    a.noteMcpCall("read_view",false,14,6)
+    check a.reportData().total.mcpTokens==14
+    a.bucket-=1
+    a.noteMcpCall("read_view",false,4,2)
+    check a.reportData().total.mcpTokens==16
+    a.controls.privateMode=true
+    a.noteMcpCall("read_view",false,35,9)
+    check a.reportData().total.mcpTokens==16
+
+  test "hook install and removal preserve unrelated settings":
+    let exe=getAppDir() / "lyracore.exe"
+    for c in [clients.codex,clients.cursor,clients.claudeCode]:
+      let path=c.hookPath(temp / "hook-project")
+      let dir=path.parentDir.parentDir
+      createDir(path.parentDir)
+      writeFile(path,"""{"custom":123}""")
+      c.configureHook(dir,exe,true)
+      c.configureHook(dir,exe,true)
+      check c.containsHook(dir,exe)
+      c.configureHook(dir,exe,false)
+      check not c.containsHook(dir,exe)
+      check parseFile(path)["custom"].getInt==123
+      writeFile(path,"{bad")
+      expect ValueError: c.configureHook(dir,exe,true)
+      check readFile(path)=="{bad"
+
+  test "simple builds only and no second rewrite or privilege requests":
+    let exe=getAppDir() / "lyracore.exe"
+    for c in [clients.codex,clients.cursor,clients.claudeCode]:
+      var request= %*{"tool_name":"Bash","tool_input":{"command":"nimble -y test","timeout":5000}}
+      if c==clients.cursor: request["tool_name"]= %"Shell"
+      let response=c.rewriteBuild(request,exe)
+      let input=if c==clients.cursor:response["updated_input"] else:response["hookSpecificOutput"]["updatedInput"]
+      check " run nimble -y test" in input["command"].getStr
+      check input["timeout"].getInt==5000
+      request["tool_input"]=input
+      check c.rewriteBuild(request,exe).len==0
+      for cmd in ["git status","nimble test && echo foo","npm test > a.txt","cargo test | more","nimble test\nexit"]:
+        request["tool_input"]["command"]= %cmd
+        check c.rewriteBuild(request,exe).len==0
+      request["tool_input"]= %*{"command":"npm test","sandbox_permissions":"require_escalated"}
+      check c.rewriteBuild(request,exe).len==0
+
+  when defined(windows):
+    test "live events remain until the last connection closes":
+      let project=engine().project
+      var x,y:pointer
+      announce(x,project,1)
+      announce(y,project,1)
+      check connected(project,1) and not connected(project,0)
+      disconnect(x)
+      check connected(project,1)
+      disconnect(y)
+      check not connected(project,1)
+
+    test "older preferences have no update consent and recent folders are unique":
+      let old=decodePrefs(%*{"last":root})
+      check old.folders == @[root] and not old.autoUpdate and not old.light
+      let prefs=decodePrefs(%*{"last":root,"folders":[temp,root,temp],"light":true,"autoUpdate":true})
+      check prefs.autoUpdate and prefs.light and prefs.folders == @[root,temp]
+
+    test "release manifests bind the Windows version and updater digest":
+      let hash="f".repeat(64)
+      let zip=hash & "  LyraCore-0.2.0-windows-x64.zip\n"
+      let packageLine=hash & "  " & Package & "\n"
+      let current=parseRelease(zip & packageLine)
+      check current.version=="0.2.0" and current.digest=="sha256:" & hash
+      check parseRelease(zip).digest==""
+      expect ValueError: discard parseRelease(zip & packageLine & packageLine)
+      expect ValueError: discard parseRelease(zip.replace("0.2.0","../new"))
+      expect ValueError: discard parseRelease(zip & "bad  " & Package)
+
+    test "update integrity, stable versions and same-directory install":
+      check newer("0.10.0","0.9.9") and not newer("0.2.0","0.2.0")
+      expect ValueError: discard newer("0.3.0-beta","0.1.0")
+      let version="101.2.3"
+      let dir=temp / "staging"
+      createDir(dir)
+      let cli=dir / "lyracore.exe"
+      let gui=dir / Product
+      writeFile(cli,"old cli")
+      writeFile(gui,"old gui")
+      let blob=bundle(version,"MZcli","MZgui")
+      check checksum("abc")=="sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      expect ValueError: installBundle(dir,blob,version,checksum("invalid"))
+      expect ValueError: installBundle(dir,blob,"0.0.1",checksum(blob))
+      expect ValueError: discard unpack(blob,"0.3.1")
+      expect ValueError: discard unpack(blob[0..^6],version)
+      check readFile(cli)=="old cli" and readFile(gui)=="old gui"
+      installBundle(dir,blob,version,checksum(blob))
+      check readFile(cli)=="MZcli" and readFile(gui)=="MZgui"
+
 suite "Local dashboard":
   test "relaunch reclaims the same port for a different project with an open client":
     let exe = getAppDir() / addFileExt("lyracore", ExeExt)
@@ -629,7 +784,7 @@ suite "Local dashboard":
     let json = parseJson(request("api/status")[1])
     check json["project"].getStr == "project with spaces"
     check json["version"].getStr == Version
-    check json["estimated"].getBool and json["bytesPerToken"].getInt == 4
+    check json["estimated"].getBool == (json["metrics"]["tokenSamples"].getInt==0)
     check json["tokens"].hasKey("saved")
     check request("other")[0] == Http404
     check request("",HttpPost)[0] == Http405
@@ -768,8 +923,8 @@ suite "MCP protocol":
     check e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"invalid"})["error"]["code"].getInt == -32601
     check e.dispatch(%*{"jsonrpc":"2.0","id":1,"method":"ping"})["result"].kind == JObject
   test "catalog only advertises permitted operations":
-    check publicCatalog(false).len == 11
-    check publicCatalog(true).len == 12
+    check publicCatalog(false).len == 12
+    check publicCatalog(true).len == 13
     check publicCatalog(false).getElems.allIt(it["name"].getStr != "run_task")
     for descriptor in publicCatalog(true):
       check descriptor["inputSchema"]["properties"].kind == JObject
@@ -802,16 +957,19 @@ suite "MCP protocol":
       check response["id"].getInt == 42
       check "error" notin response
       response["result"]
-    check rpc("initialize",%*{"protocolVersion":"2025-11-25"})["serverInfo"]["name"].getStr == "lyracore"
+    check rpc("initialize",%*{"protocolVersion":"2025-11-25","clientInfo":{"name":"Cursor"}})["serverInfo"]["name"].getStr == "lyracore"
+    when defined(windows):
+      let local=newEngine(newWorkspace(root))
+      check connected(local.project,1)
     tx.writeLine("""{"jsonrpc":"2.0","method":"notifications/initialized"}""")
     let discovered = rpc("tools/list",%*{})["tools"]
-    check discovered.len == 12
+    check discovered.len == 13
     for t in discovered:
       let name = t["name"].getStr
       let args = case name
         of "read_view","outline_file": %*{"file_path":"lib.py"}
         of "open_definition": %*{"file_path":"lib.py","symbol_name":"greet"}
-        of "locate_name","search_text": %*{"query":"greet"}
+        of "locate_name","search_text","task_context": %*{"query":"greet"}
         of "trace_name","symbol_context": %*{"symbol_name":"greet"}
         of "run_task": %*{"command":"echo ready"}
         of "condense_log": %*{"raw_output":"Error: test"}
@@ -821,6 +979,7 @@ suite "MCP protocol":
       check not res["isError"].getBool
     tx.close()
     check server.waitForExit(4000) == 0
+    when defined(windows): check not connected(local.project,1)
 
 if temp.parentDir.normalizedPath == getTempDir().normalizedPath and temp.lastPathPart.startsWith("lyra-tests-"):
   removeDir(temp)

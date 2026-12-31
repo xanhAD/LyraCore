@@ -1,10 +1,10 @@
 import lyra/app/language
 ## LyraCore Desktop for Windows. Build with nimble desktop.
 when not defined(windows): {.error:"LyraCore Desktop requires Windows".}
-import std/[os, strutils, math]
+import std/[os, strutils, math, osproc]
 import lyra/desktop/[native,paint,model,layout]
 import lyra/engine/[workspace,state]
-import lyra/app/clients
+import lyra/app/[clients,updates,hooks]
 
 var app:App
 var taskbarCreated:U
@@ -21,6 +21,36 @@ proc animate() =
 proc alert(msg:string,ask=false):bool =
   let flags = if ask: 0x124'u32 else: 0x30'u32
   MessageBoxW(app.win,newWideCString(msg),newWideCString(AppName),flags)==6
+
+var updater:Process
+proc startUpdater() =
+  if not app.prefs.autoUpdate or updater!=nil: return
+  try:
+    updater=startProcess(cli(),args=["update","--apply"],options={poDaemon,poStdErrToStdOut})
+  except OSError:
+    app.mark(tr("Unable to start updater","Không thể khởi động trình cập nhật"))
+
+proc pollUpdater() =
+  if updater==nil or updater.running: return
+  let ok=updater.peekExitCode()==0
+  updater.close()
+  updater=nil
+  if not app.prefs.autoUpdate: return
+  var status=""
+  if ok:
+    try: status=parseJson(readText(updatePath(),4096)){"status"}.getStr
+    except CatchableError: discard
+  app.mark(if status.startsWith("installed "):tr("Update installed. Restart LyraCore and your AI app.","Đã cập nhật. Mở lại LyraCore và ứng dụng AI.")
+           elif status=="current":tr("LyraCore is up to date","Bạn đang dùng phiên bản mới nhất")
+           else:tr("Could not update from GitHub","Không thể cập nhật từ GitHub"))
+  SetTimer(app.win,Dismiss,6000,nil)
+  animate()
+
+proc caption() =
+  var darkMode=int32(not app.prefs.light)
+  var titleColor=if app.prefs.light:0x00ffffff'i32 else:0x001c1914'i32
+  DwmSetWindowAttribute(app.win,20,addr darkMode,4)
+  DwmSetWindowAttribute(app.win,35,addr titleColor,4)
 
 proc show() =
   if app.tray:
@@ -66,6 +96,49 @@ proc command(id:Action) =
   app.toast=""
   case id
   of overview..security: app.jump(View(ord(id)-ord(overview)))
+  of row0..row5:
+    app.selected=Client(ord(id)-ord(row0))
+    app.jump(connections)
+  of project0..project5:
+    let i=ord(id)-ord(project0)
+    if i<app.prefs.folders.len: changeProject(app.prefs.folders[i])
+  of remove0..remove5:
+    let i=ord(id)-ord(remove0)
+    if i<app.prefs.folders.len:
+      if app.prefs.folders[i]==app.current: app.engine=nil
+      if app.prefs.folders[i]==app.prefs.last: app.prefs.last=""
+      app.prefs.folders.delete(i)
+      app.persist()
+      discard app.checkFolders()
+  of breakdownTab..monthPeriod:
+    app.period=ord(id)-ord(breakdownTab)
+    app.animAt=GetTickCount64()
+    app.oldNav=ord(app.view)
+  of lightSwitch:
+    app.prefs.light=not app.prefs.light
+    app.persist()
+    caption()
+  of hookSwitch:
+    if not app.active or app.selected notin {codex,cursor,claudeCode}: return
+    let enable=not app.hooked[ord(app.selected)]
+    let msg=if enable:tr("Wrap simple build and test commands in lyracore run? This adds a project hook. Review any permission prompts in the client.","Dùng lyracore run cho lệnh build và test đơn giản? Thao tác này thêm hook cho dự án. Hãy kiểm tra yêu cầu cấp quyền trong ứng dụng.")
+            else:tr("Remove the project build hook?","Gỡ hook lọc log của dự án?")
+    if alert(msg & "\n\n" & app.selected.hookPath(app.current),true):
+      app.selected.configureHook(app.current,cli(),enable)
+      app.checkClients()
+      app.mark(tr("Saved. Reopen your AI app.","Đã lưu. Mở lại ứng dụng AI."))
+      app.toggled=id
+      app.switchAt=GetTickCount64()
+  of autoSwitch:
+    if not app.prefs.autoUpdate and not alert(tr("Check GitHub on launch and install newer stable releases? GitHub sees your IP. No project data is included.","Kiểm tra GitHub lúc mở app và tự cài bản ổn định mới hơn? GitHub thấy địa chỉ IP. LyraCore không gửi dữ liệu dự án."),true): return
+    app.prefs.autoUpdate=not app.prefs.autoUpdate
+    try: app.persist()
+    except CatchableError:
+      app.prefs.autoUpdate=not app.prefs.autoUpdate
+      raise
+    app.toggled=id
+    app.switchAt=GetTickCount64()
+    startUpdater()
   of englishUI,vietnameseUI:
     let old=app.prefs.useVietnamese
     app.prefs.useVietnamese=id==vietnameseUI
@@ -120,6 +193,10 @@ proc command(id:Action) =
     app.toggled=id
     app.switchAt=GetTickCount64()
   of forget:
+    for i,path in app.prefs.folders:
+      if path==app.current:
+        app.prefs.folders.delete(i)
+        break
     app.prefs.last=""
     app.persist()
     app.engine=nil
@@ -201,6 +278,7 @@ proc perWindow(w:H,msg:U,wp,lp:int):int =
     case wp
     of Monitor:
       if not app.busy and IsIconic(w)==0 and IsWindowVisible(w)!=0:
+        pollUpdater()
         if app.inspect(): redraw()
     of Animation:
       if not app.sc or (app.progress(app.animAt,820)>=1 and app.progress(app.hoverAt,160)>=1 and
@@ -242,7 +320,7 @@ proc perWindow(w:H,msg:U,wp,lp:int):int =
       if GetKeyState(17)<0: command(choose)
     of 86:
       if app.view==filterView and GetKeyState(17)<0: command(pasteLog)
-    of 49..54:
+    of 49..55:
       if GetKeyState(17)<0: app.jump(View(wp-49))
     else: discard
     animate()
@@ -292,7 +370,9 @@ proc run() =
   app.prefs=readPrefs()
   vietnamese=app.prefs.useVietnamese
   when defined(lyraPreview):
-    if "--preview" in args: vietnamese="--vi" in args
+    if "--preview" in args:
+      vietnamese="--vi" in args
+      app.prefs.light="--light" in args
   app.startup=startup()
   var motion=1'i32
   SystemParametersInfoW(0x1042,0,addr motion,0)
@@ -320,10 +400,7 @@ proc run() =
     area.l+(area.r-area.l-width) div 2,area.t+(area.b-area.t-height) div 2,width,height,nil,nil,instance,nil)
   if win==nil: raiseOSError(osLastError())
   app.win=win
-  var darkMode=1'i32
-  var titleColor=0x001c1914'i32
-  DwmSetWindowAttribute(win,20,addr darkMode,4)
-  DwmSetWindowAttribute(win,35,addr titleColor,4)
+  caption()
   taskbarCreated=RegisterWindowMessageW(newWideCString("TaskbarCreated"))
   DragAcceptFiles(win,1)
   when defined(lyraPreview):
@@ -332,6 +409,11 @@ proc run() =
       let target=BeginPaint(win,addr ps)
       app.width=1060
       app.height=710
+      if "--sample" in args:
+        app.period=1
+        app.online[0]=true
+        for i in 0..23: app.data.hours[i]=int64((i*739+153) mod 1618)
+      discard app.checkFolders()
       for v in View:
         app.view=v
         if v==filterView and "--sample" in args:
@@ -343,6 +425,7 @@ proc run() =
       DestroyWindow(win)
       return
   if app.active and app.stats.mcpCalls==0: app.jump(connections)
+  startUpdater()
   if "--tray" in args: hide()
   if not app.tray:
     ShowWindow(win,1)

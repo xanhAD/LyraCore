@@ -1,5 +1,5 @@
 import std/[os, strutils, sets, tables, algorithm, editdistance]
-import ../engine/[workspace, state, views]
+import ../engine/[workspace, state, views, tokenizer]
 import symbols, reader
 
 type
@@ -245,3 +245,57 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
   result.add blocks.join("")
   if files.len > blocks.len: result.add "+" & $(files.len - blocks.len) & " more files"
   result = capped(result,ceiling)
+  # Keep the wire-size cap and also enforce the requested token limit.
+  if tokenCount(result)>budget:
+    var lo=0
+    var hi=result.len
+    var fit=""
+    while lo<hi:
+      let mid=(lo+hi) div 2
+      let trial=prefix(result,mid) & "\n…"
+      if tokenCount(trial)<=budget:
+        fit=trial
+        lo=mid+1
+      else: hi=mid
+    result=fit
+
+proc taskContext*(e:Engine,query,root:string,limit:int):string =
+  ## Local lexical ranking. Never execute the task or send a prompt elsewhere.
+  type Match=tuple[score:int,label:string,body:string]
+  var terms:seq[string]
+  for token in identifiers(query.toLowerAscii):
+    if token.len in 2..96 and token notin terms and token notin
+        ["the","how","can","and","for","fix","where","with","this","from","find","code","does","please"]:
+      terms.add token
+      if terms.len>=12: break
+  if terms.len==0: fail("Include a filename, identifier or task keyword")
+  var best:seq[Match]
+  var report:Report
+  proc order(a,b:Match):int =
+    result=cmp(b.score,a.score)
+    if result==0: result=cmp(a.label,b.label)
+  for (path,name,ext,text) in scan(e,root,report,true):
+    let entry=e.indexSource(path,text)
+    let filename=name.toLowerAscii
+    var lines:seq[string]
+    for sym in entry.items:
+      let ident=sym.name.toLowerAscii
+      let signature=sym.signature.toLowerAscii
+      var score=0
+      for term in terms:
+        if ident==term: score+=26
+        elif term in ident: score+=12
+        elif term in signature: score+=5
+        if term in filename: inc score
+      if score==0 or (best.len>=limit and score<=best[^1].score): continue
+      if lines.len==0: lines=text.splitLines
+      if sym.first<1 or sym.first>lines.len: continue
+      let last=min(min(lines.len,sym.last),sym.first+8)
+      let content=capped(lines[sym.first-1..last-1].join("\n"),570)
+      best.add (score,name & ":" & $sym.first & "-" & $sym.last,content &
+        (if last<sym.last: "\n[…]" else: ""))
+      best.sort(order)
+      if best.len>limit: best.setLen(limit)
+  for item in best: result.add item.label & "\n" & item.body & "\n"
+  if best.len==0: result="No matching declarations. Try search_text."
+  result.add report.summary

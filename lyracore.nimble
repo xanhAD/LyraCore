@@ -1,4 +1,4 @@
-version = "0.1.2"
+version = "0.2.0"
 author = "xanhAD and LyraCore contributors"
 description = "Local code navigation and compact context for MCP clients"
 license = "Proprietary"
@@ -23,6 +23,7 @@ task desktop, "Build the native Windows desktop app and MCP server":
     let flags = " -d:release --stackTrace:off --lineTrace:off --opt:size --passC:-g0 --passC:-flto --passL:-flto --passL:-s "
     exec "nim c" & flags & "--outdir:bin src/lyracore.nim"
     exec "nim c" & flags & "--app:gui --passL:build/lyra.res --out:\"bin/LyraCore Desktop.exe\" src/desktop.nim"
+    exec "nim c -r --hints:off --outdir:build tools/bundle.nim"
   else:
     quit("Desktop is available on Windows.", 1)
 

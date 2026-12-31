@@ -1,10 +1,10 @@
 import std/unicode
-import ../engine/[workspace, state]
+import ../engine/[workspace, state, sessions, tokenizer]
 import tools
 
 const
   Protocols* = ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
-  Guide* = """Use LyraCore MCP first for code. Combine definitions and uses with symbol_context(include_body=true) and scattered lines with read_view(ranges). Reuse context. For authorized builds and tests, prefer lyracore run if available. Use condense_log(file_path, focus=true) for existing logs."""
+  Guide* = """Use LyraCore MCP first for code. Start broad tasks with task_context. Combine definitions and uses with symbol_context(include_body=true) and scattered lines with read_view(ranges). Reuse context. For authorized builds and tests, prefer lyracore run if available. Use condense_log(file_path, focus=true) for existing logs."""
   Resources = [("stats","Project counters","text/plain"),
                ("guide","Navigation guide","text/markdown"),
                ("config","Workspace settings","application/json")]
@@ -26,6 +26,9 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
   var answer = newJObject()
   case action
   of "initialize":
+    if e.slot<0:
+      e.slot=clientSlot(p{"clientInfo","name"}.getStr)
+      if e.serving: announce(e.liveHandle,e.project,e.slot)
     let client = p{"protocolVersion"}.getStr
     let agreed = if client in Protocols: client else: Protocols[0]
     answer = %*{"protocolVersion":agreed, "serverInfo":{"name":"lyracore","version":Version},
@@ -43,10 +46,11 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
     if not e.syncControls():
       let content = %*[{"type":"text","text":"LyraCore is paused for this project. Resume in LyraCore Desktop."}]
       return %*{"jsonrpc":"2.0","id":id,"result":{"content":content,"isError":true}}
+    e.startBucket()
     var reply: tuple[text:string, failed:bool]
     try: reply = e.execute(op)
     except CatchableError as ex: reply = (capped(ex.msg,2048),true)
-    e.noteMcpCall($op.action,reply.failed,reply.text.len)
+    e.noteMcpCall($op.action,reply.failed,reply.text.len,if e.controls.privateMode: 0'i64 else: tokenCount(reply.text))
     answer = %*{"content":[{"type":"text","text":reply.text}],"isError":reply.failed}
   of "resources/templates/list": answer["resourceTemplates"] = newJArray()
   of "resources/list":
@@ -89,6 +93,10 @@ proc handle*(e: Engine, line: string): string =
     result = $rpcError(newJNull(),-32603,ex.msg)
 
 proc serve*(e: Engine) =
+  e.serving=true
+  defer:
+    disconnect(e.liveHandle)
+    e.serving=false
   ## Read one bounded JSON object per line. stdout is reserved for MCP.
   var line = newStringOfCap(4096)
   while true:

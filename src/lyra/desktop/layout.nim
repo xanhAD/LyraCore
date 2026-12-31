@@ -1,25 +1,27 @@
 import ../app/language
 ## Immediate-mode desktop view. Animations use bounded easing. No idle animation loop.
-import std/[math,strutils]
+import std/[math,strutils,os]
 import ../engine/[workspace,state]
 import ../app/clients
 import native, paint, model
 
+var light:bool
+template tone(day,night:Ink):Ink = (if light:day else:night)
+template bg:Ink = tone(0xfff0f5f6'u32,0xff101416'u32)
+template side:Ink = tone(0xffffffff'u32,0xff14191c'u32)
+template panel:Ink = tone(0xffffffff'u32,0xff191f22'u32)
+template edge:Ink = tone(0xffd9e4e6'u32,0xff2a3235'u32)
+template ink:Ink = tone(0xff192e34'u32,0xfff1f6f5'u32)
+template sub:Ink = tone(0xff475e64'u32,0xff9eaeaf'u32)
+template soft:Ink = tone(0xff526a70'u32,0xff869797'u32)
+template accent:Ink = tone(0xff00795e'u32,0xff69e4bc'u32)
+template dark:Ink = tone(0xffffffff'u32,0xff0f352c'u32)
+template teal:Ink = tone(0xffd8f3eb'u32,0xff1d3833'u32)
+template blue:Ink = tone(0xff245c99'u32,0xff91b9fd'u32)
+template lilac:Ink = tone(0xff7044ae'u32,0xffbda5fa'u32)
+template amber:Ink = tone(0xff984700'u32,0xfff6bc79'u32)
+template red:Ink = tone(0xffac3835'u32,0xffff9998'u32)
 const
-  bg = 0xff101416'u32
-  side = 0xff14191c'u32
-  panel = 0xff191f22'u32
-  edge = 0xff2a3235'u32
-  ink = 0xfff1f6f5'u32
-  sub = 0xff9eaeaf'u32
-  soft = 0xff869797'u32
-  accent = 0xff69e4bc'u32
-  dark = 0xff0f352c'u32
-  teal = 0xff1d3833'u32
-  blue = 0xff91b9fd'u32
-  lilac = 0xffbda5fa'u32
-  amber = 0xfff6bc79'u32
-  red = 0xffff9998'u32
   navW = 214
   mainX = navW+32
 
@@ -53,7 +55,7 @@ proc icon(c:Canvas,id:Action,x,y:int,col:Ink,sz=20) =
       draw([(3,j),(k-2,j)])
       draw([(k+2,j),(21,j)])
       circ(k,j,2)
-  of choose:
+  of choose,projectsNav:
     draw([(2,6),(3,5),(9,5),(12,8),(20,8),(22,10),(22,18),(20,20),(4,20),(2,18),(2,6)])
   of play: c.shape(x,y,sz,[(7,4),(20,12),(7,20)],col,true)
   of restart,refresh:
@@ -102,8 +104,8 @@ proc toned(a:App,id:Action,col:Ink,bright=false):Ink =
 proc button(a:var App,c:Canvas,id:Action,x,y,w:int,text:string,primary=false,glyph=none,danger=false,h=38) =
   a.zone(c,id,x,y,w,h)
   let color=if primary:dark elif danger:red else:ink
-  let base=if primary: accent elif danger:0xff342427'u32 else:0xff242d30'u32
-  c.box(x,y,w,h,a.toned(id,base,primary),10,(if primary or danger: 0'u32 else:0xff354043'u32))
+  let base=if primary: accent elif danger:tone(0xffffedeb'u32,0xff342427'u32) else:tone(0xfff3f7fa'u32,0xff242d30'u32)
+  c.box(x,y,w,h,a.toned(id,base,primary),10,(if primary or danger: 0'u32 else:tone(0xffd1dfe2'u32,0xff354043'u32)))
   let withIcon=glyph!=none
   if withIcon:
     let offset=if text.len==0: (w-18) div 2 else: 13
@@ -117,22 +119,32 @@ proc toggle(a:var App,c:Canvas,id:Action,x,y:int,on:bool) =
   if id==a.toggled:
     let f=a.progress(a.switchAt,230)
     t=if on: f else: 1-f
-  c.box(x,y,44,24,a.toned(id,mix(0xff48555a'u32,accent,t)),12)
+  c.box(x,y,44,24,a.toned(id,mix(tone(0xffaabec2'u32,0xff48555a'u32),accent,t)),12)
   c.dot(x+12+int(round(20*t)),y+12,8,mix(ink,dark,t))
 
 proc sidebar(a:var App,c:Canvas) =
   c.box(0,0,navW,a.height,side)
   c.box(navW-1,0,1,a.height,edge)
   c.logo(23,27,31)
-  c.label("LyraCore",64,22,128,38,23,ink,true)
+  c.label("LyraCore",64,22,104,38,22,ink,true)
+  a.zone(c,lightSwitch,167,24,35,35)
+  c.box(167,24,35,35,a.toned(lightSwitch,bg),11,edge)
+  if light:
+    c.dot(184,42,9,sub)
+    c.dot(188,38,8,bg)
+  else:
+    c.arc(184,41,5,0,360,1.6,sub)
+    for j in 0..7:
+      let t=PI*j.float/4
+      c.dot(184+int(round(10*cos(t))),41+int(round(10*sin(t))),1,sub)
   c.label(tr("WORKSPACE","KHÔNG GIAN"),25,98,150,22,11,soft,true)
   let now=ord(a.view)
   let move=a.progress(a.animAt,270)
-  let activeY=135+int(round((now.float*move+a.oldNav.float*(1-move))*50))
+  let activeY=127+int(round((now.float*move+a.oldNav.float*(1-move))*48))
   c.box(14,activeY,navW-28,43,teal,11)
   c.box(14,activeY+11,3,21,accent,2)
   for i,title in titles:
-    let y=135+i*50
+    let y=127+i*48
     let key=Action(ord(overview)+i)
     a.zone(c,key,14,y,navW-28,43)
     if i!=now and a.hover==key: c.box(14,y,navW-28,43,a.toned(key,side),10)
@@ -168,19 +180,19 @@ proc scopeBar(a:var App,c:Canvas,x,y:int) =
     c.label(name,xx,y+4,110,34,13,if chosen:accent else:sub,true,center)
 
 proc header(a:var App,c:Canvas,w:int) =
-  let scoped=a.active and a.view in {home,activity}
+  let scoped=a.active and (a.view==home or (a.view==activity and a.period==0))
   c.label(titles[ord(a.view)],mainX,23,w-(if scoped:420 else:185),43,29,ink,true)
-  if scoped: a.scopeBar(c,mainX+w-395,35)
+  if scoped: a.scopeBar(c,mainX+w-395,24)
   if a.view==filterView:
     c.label(tr("Strip build noise locally before sharing a log.","Lọc nội dung thừa ngay trên máy trước khi gửi log."),mainX,67,w-170,24,14,sub)
-    a.button(c,pasteLog,mainX+w-153,35,153,tr("Paste log","Dán log"),true,copyConfig,h=42)
+    a.button(c,pasteLog,mainX+w-153,24,153,tr("Paste log","Dán log"),true,copyConfig,h=42)
   else:
     c.icon(choose,mainX,72,sub,16)
-    c.label(if a.active:a.current else:tr("No project selected","Chưa chọn dự án"),mainX+24,67,w-205,24,13,sub)
-    a.button(c,choose,mainX+w-153,35,153,tr("Select project","Chọn dự án"),true,choose,h=42)
+    c.label(if a.active:a.current else:tr("No project selected","Chưa chọn dự án"),mainX+24,69,w-30,24,13,sub)
+    a.button(c,choose,mainX+w-153,24,153,tr("Select project","Chọn dự án"),true,choose,h=42)
 
-proc comparisonChart(c:Canvas,x,y,w:int,t:Comparison,grow:float,asBytes:bool) =
-  c.box(x,y,w,182,0xff193f3a'u32,19,0xff31564e'u32,0xff11272c'u32)
+proc comparisonChart(c:Canvas,x,y,w:int,t:Comparison,grow:float,asBytes:bool,legacy=false) =
+  c.box(x,y,w,182,tone(0xffd2f7eb'u32,0xff193f3a'u32),19,tone(0xffb7e3d7'u32,0xff31564e'u32),tone(0xffe8f5f9'u32,0xff11272c'u32))
   let cx=x+w*38 div 100
   let cy=y+91
   let label=if asBytes: tr("Bytes saved","Byte tiết kiệm") else: tr("Tokens saved","Token tiết kiệm")
@@ -190,9 +202,10 @@ proc comparisonChart(c:Canvas,x,y,w:int,t:Comparison,grow:float,asBytes:bool) =
   c.label(total,x+22,y+53,cx-x-79,62,size,ink,true)
   let note=if t.extra>0: "+" & number(t.extra) & tr(" extra"," tăng thêm")
            elif asBytes: tr("Measured · UTF-8","Đã đo · UTF-8")
-           else: tr("Estimated · 4 B/token","Ước tính · 4 B/token")
-  c.label(note,x+25,y+119,cx-x-80,28,13,if t.extra>0:amber else:0xffaccebf'u32)
-  c.arc(cx,cy,51,0,360,8,0xff2d514e'u32)
+           elif legacy: tr("Legacy · estimate","Dữ liệu cũ · ước tính")
+           else: "o200k_base"
+  c.label(note,x+25,y+119,cx-x-80,28,13,if t.extra>0:amber else:tone(0xff385e55'u32,0xffaccebf'u32))
+  c.arc(cx,cy,51,0,360,8,tone(0xffb9ded7'u32,0xff2d514e'u32))
   if t.percentSaved>0:
     c.arc(cx,cy,51,-90,t.percentSaved*3.6*grow,8,accent)
     let theta=PI*(t.percentSaved*grow/50-0.5)
@@ -202,72 +215,113 @@ proc comparisonChart(c:Canvas,x,y,w:int,t:Comparison,grow:float,asBytes:bool) =
     c.dot(dx,dy,3,ink)
   let pct=(t.percentSaved*grow).formatFloat(ffDecimal,1).replace(".",tr(".",",")) & "%"
   c.label(pct,cx-48,cy-22,96,29,if pct.len>5:18 else:21,ink,true,center)
-  c.label(tr("Saved","Đã giảm"),cx-45,cy+6,90,20,12,0xffaccebf'u32,false,center)
+  c.label(tr("Saved","Đã giảm"),cx-45,cy+6,90,20,12,tone(0xff385e55'u32,0xffaccebf'u32),false,center)
   let bx=x+w div 2
   let bw=x+w-bx-26
   for i,n in [t.input,t.output]:
     let ty=y+26+i*69
-    let tone=if i==0:0xff81a4b7'u32 elif t.extra>0:amber else:accent
+    let tone=if i==0:tone(0xff507488'u32,0xff81a4b7'u32) elif t.extra>0:amber else:accent
     c.label([tr("Original","Ban đầu"),tr("Returned","Trả về")][i],bx,ty,bw div 2,25,14,sub,true)
     c.label(number(n),bx+bw div 3,ty,bw*2 div 3,25,15,ink,true,right)
-    c.box(bx,ty+34,bw,12,0xff284746'u32,6)
+    c.box(bx,ty+34,bw,12,tone(0xffc2dedb'u32,0xff284746'u32),6)
     let fill=int(round(bw.float*grow*n.float/max(1'i64,max(t.input,t.output)).float))
     if fill>0: c.box(bx,ty+34,fill,12,tone,min(fill div 2,6))
 
-proc statCard(c:Canvas,x,y,w:int,key:Action,title,value:string,color:Ink) =
-  c.box(x,y,w,98,panel,15,edge)
-  c.box(x+14,y+13,26,26,mix(panel,color,0.12),8)
-  c.icon(key,x+19,y+18,color,16)
-  c.label(title,x+47,y+12,w-51,28,13,sub,true)
-  c.label(value,x+15,y+44,w-24,40,if value.len>9:20 else:28,ink,true)
+proc clientMark(c:Canvas,i,x,y:int) =
+  case i
+  of 0:
+    c.box(x,y,24,24,blue,7)
+    c.shape(x,y,24,[(5,7),(10,12),(5,17)],bg)
+    c.box(x+12,y+15,7,2,bg,1)
+  of 1:
+    c.shape(x,y,24,[(12,1),(22,6),(12,12),(2,6)],ink,true)
+    c.shape(x,y,24,[(2,8),(11,13),(11,23),(2,17)],soft,true)
+    c.shape(x,y,24,[(13,13),(22,8),(22,17),(13,23)],sub,true)
+  of 2:
+    c.shape(x,y,24,[(1,6),(4,4),(17,14),(17,3),(23,5),(23,19),(17,22),(1,9)],0xff3299e4'u32,true)
+    c.shape(x,y,24,[(1,15),(17,2),(17,9),(4,20),(1,18)],blue,true)
+  of 3:
+    for j in 0..6:
+      let t=PI*j.float/7
+      let dx=int(round(11*cos(t)))
+      let dy=int(round(11*sin(t)))
+      c.shape(x,y,24,[(12+dx,12+dy),(12-dx,12-dy)],0xffe08050'u32)
+  of 4:
+    c.box(x+3,y+4,18,14,0xffdb8061'u32,1)
+    for dx in [0,21]: c.box(x+dx,y+9,3,6,0xffdb8061'u32)
+    for dx in [5,9,14,18]: c.box(x+dx,y+17,2,4,0xffdb8061'u32)
+    for dx in [7,15]: c.box(x+dx,y+8,2,5,bg)
+  else: c.icon(apps,x,y,lilac,24)
+
+proc stateLabel(a:App,i:int):string =
+  if a.online[i]: tr("Connected","Đang kết nối")
+  elif a.configured[i] and i==0: tr("Rules added","Đã có hướng dẫn")
+  elif a.configured[i]: tr("Configured","Đã cấu hình")
+  elif a.data.apps[i].mcpCalls>0 or i==5: tr("Offline","Ngoại tuyến")
+  else: tr("No setup found","Chưa thấy cấu hình")
 
 proc overviewPage(a:var App,c:Canvas,w:int) =
   let x=mainX
   let s=a.visibleStats()
-  c.comparisonChart(x,110,w,s.comparison(a.bytes),a.progress(a.animAt,690),a.bytes)
-  let cell=(w-36) div 4
-  for i,(key,title,value,tint) in [(events,tr("MCP calls","Lượt gọi MCP"),number(s.mcpCalls),accent),
-      (compactSwitch,tr("File reads","Lượt đọc tệp"),number(s.reads),blue),
-      (clearCache,tr("Cache hits","Dùng lại"),number(s.hits),lilac),
-      (statsSwitch,tr("MCP errors","Lỗi MCP"),number(s.mcpErrors),amber)]:
-    let ww=if i==3: w-3*(cell+12) else:cell
-    c.statCard(x+i*(cell+12),306,ww,key,title,value,tint)
-  let y=418
-  let left=w*62 div 100
-  let rightX=x+left+14
-  let rw=w-left-14
+  c.comparisonChart(x,110,w,s.comparison(a.bytes),a.progress(a.animAt,690),a.bytes,
+    s.tokenSamples==0 and s.inputBytes>0)
+  c.box(x,306,w,309,panel,16,edge)
   let paused=a.engine.controls.paused
-  let pvt=a.engine.controls.privateMode
-  let last=a.stats
-  let old=last.lastMcpAt>0 and last.lastVersion!=Version
-  c.box(x,y,left,200,panel,16,edge)
-  c.label(tr("MCP tools","Công cụ MCP"),x+20,y+13,left-150,31,18,ink,true)
-  let tone=if paused:amber else:accent
-  c.box(x+left-124,y+15,104,27,mix(panel,tone,0.1),13)
-  c.dot(x+left-109,y+28,4,tone)
-  c.label(if paused:tr("Paused","Tạm dừng") else:tr("Enabled","Cho phép"),x+left-99,y+14,77,28,13,tone,true)
-  let info=if pvt:tr("Recording off","Đã tắt thống kê")
-           elif s.lastMcpAt==0:tr("No calls recorded yet","Chưa có lượt gọi")
-           else:s.lastTool & "   ·   " & whenCalled(s.lastMcpAt)
-  c.label(info,x+21,y+50,left-42,25,14,ink,true)
-  let version=if old:tr("Last call used an older build. Restart your AI app.","Lần gọi cuối dùng bản cũ. Mở lại ứng dụng AI.")
-              elif last.lastMcpAt==0:tr("Waiting for the first MCP call.","Đang chờ lượt gọi MCP đầu tiên.")
-              else:tr("Last server   v","MCP gần nhất   v") & last.lastVersion &
-                (if s.measuredCalls==0: "" else: "   ·   " & number(s.lastReplyBytes) & tr(" B returned"," B trả về"))
-  c.label(version,x+21,y+78,left-42,27,13,if old:amber else:sub)
-  c.box(x+20,y+119,left-40,1,edge)
-  let btn=(left-54) div 3
-  a.button(c,play,x+19,y+140,btn,if paused:tr("Resume","Tiếp tục") else:tr("Pause","Tạm dừng"))
-  a.button(c,restart,x+27+btn,y+140,btn,tr("Reload","Nạp lại"),false,restart)
-  a.button(c,openActivity,x+35+2*btn,y+140,btn,tr("Activity","Hoạt động"))
-  c.box(rightX,y,rw,200,0xff1d232f'u32,16,0xff303a50'u32,0xff19202b'u32)
-  c.icon(cleaner,rightX+19,y+18,blue,22)
-  c.label(tr("Log filter","Lọc log"),rightX+48,y+13,rw-65,32,18,ink,true)
-  c.label(tr("Trim terminal output before","Rút gọn log terminal trước khi"),rightX+20,y+55,rw-36,25,14,sub)
-  c.label(tr("pasting it into your AI app.","dán vào ứng dụng AI."),rightX+20,y+79,rw-36,25,14,sub)
-  a.button(c,openFilter,rightX+20,y+139,rw-40,tr("Filter a log","Mở bộ lọc"),true,cleaner)
-  c.label(tr("Project estimates only. AI plan usage is separate.","Chỉ ước tính cho dự án. Hạn mức AI được tính riêng."),x+2,636,w-160,28,13,sub)
-  a.button(c,units,x+w-137,633,137,if a.bytes:tr("Show tokens","Xem token") else:tr("Show bytes","Xem byte"),h=34)
+  let old=a.stats.lastMcpAt>0 and a.stats.lastVersion!=Version
+  let note=if paused:tr("Paused","Đã tạm dừng")
+           elif a.engine.controls.privateMode:tr("Local recording off","Đã tắt lưu số liệu")
+           elif old:tr("Older server · restart AI app","MCP cũ · mở lại ứng dụng AI")
+           else: number(s.mcpCalls) & tr(" total calls"," lượt gọi tổng cộng")
+  c.label(tr("MCP clients","Ứng dụng MCP"),x+21,313,w-345,34,17,ink,true)
+  c.label(note,x+w-343,313,320,34,13,if old or paused:amber else:sub,true,right)
+  let statusX=x+w*29 div 100
+  let countX=x+w-333
+  c.label(tr("Application","Ứng dụng"),x+22,348,170,24,12,soft,true)
+  c.label(tr("Status","Trạng thái"),statusX,348,150,24,12,soft,true)
+  c.label(tr("Calls","Lượt gọi"),countX,348,104,24,12,soft,true,right)
+  c.label(if a.bytes:tr("Reply bytes","Byte trả về") else:tr("Reply tokens","Token trả về"),x+w-228,348,106,24,12,soft,true,right)
+  c.label(tr("Saved","Đã giảm"),x+w-118,348,95,24,12,soft,true,right)
+  for i in 0..5:
+    let y=373+i*39
+    let row=Action(ord(row0)+i)
+    a.zone(c,row,x+10,y,w-20,38)
+    if a.hover==row: c.box(x+10,y,w-20,38,a.toned(row,panel),9)
+    c.box(x+22,y,w-44,1,edge)
+    c.clientMark(i,x+22,y+8)
+    c.label(ClientNames[i],x+58,y,statusX-x-65,39,14,ink,true)
+    let color=if a.online[i]:accent elif a.configured[i]:blue else:soft
+    if a.online[i]: c.dot(statusX+5,y+20,8,mix(panel,accent,0.16))
+    c.dot(statusX+5,y+20,4,color)
+    c.label(a.stateLabel(i),statusX+19,y,countX+34-statusX,39,13,color)
+    let rec=if a.sinceOpen:a.data.apps[i].since(a.appBase[i]) else:a.data.apps[i]
+    c.label(number(rec.mcpCalls),countX,y,104,39,14,if rec.mcpCalls>0:ink else:soft,false,right)
+    let change=rec.comparison(a.bytes)
+    let amount=if change.extra>0:"−" & number(change.extra) else:number(change.saved)
+    c.label(amount,x+w-118,y,95,39,14,if change.extra>0:amber elif change.saved>0:accent else:soft,true,right)
+    c.label(number(if a.bytes:rec.mcpBytes else:rec.mcpTokens),x+w-228,y,106,39,14,if rec.mcpBytes>0:ink else:soft,true,right)
+  a.button(c,play,x,630,110,if paused:tr("Resume","Tiếp tục") else:tr("Pause","Tạm dừng"))
+  a.button(c,restart,x+120,630,121,tr("Reload","Nạp lại"),false,restart)
+  a.button(c,openActivity,x+251,630,135,tr("Activity","Hoạt động"),false,events)
+  a.button(c,units,x+w-137,630,137,if a.bytes:tr("Show tokens","Xem token") else:tr("Show bytes","Xem byte"))
+
+proc projectsPage(a:var App,c:Canvas,w:int) =
+  let x=mainX
+  c.label(tr("Recent projects","Dự án gần đây"),x+2,105,w,32,18,ink,true)
+  for i,path in a.prefs.folders:
+    let info=a.folders[i]
+    let y=149+i*78
+    let id=Action(ord(project0)+i)
+    let sel=path==a.current
+    a.zone(c,id,x,y,w-100,68)
+    c.box(x,y,w,68,a.toned(id,if sel:teal else:panel),12,if sel:accent else:edge)
+    c.icon(choose,x+18,y+22,if sel:accent else:sub,24)
+    c.label(path.lastPathPart,x+57,y+6,w-385,28,16,ink,true)
+    c.label(path,x+57,y+33,w-188,25,13,sub)
+    let value=if not info.available:tr("Unavailable","Không khả dụng")
+              else: number(info.clients) & tr(" live"," kết nối") & "   ·   " & number(info.calls) & tr(" calls"," lượt gọi")
+    c.label(value,x+w-341,y+6,222,28,13,if info.clients>0:accent else:sub,true,right)
+    a.button(c,Action(ord(remove0)+i),x+w-96,y+17,79,tr("Forget","Quên"),h=34)
+  c.label(tr("Select a folder to add it here. Forget only removes it from this list.","Chọn thư mục để thêm. Quên chỉ xóa dự án khỏi danh sách này."),x+2,625,w-5,33,14,sub)
 
 proc logPage(a:var App,c:Canvas,w:int) =
   let x=mainX
@@ -282,13 +336,13 @@ proc logPage(a:var App,c:Canvas,w:int) =
     c.label(tr("Copy your terminal output, then paste it here.","Sao chép kết quả terminal rồi dán vào đây."),x+24,308,w-48,32,16,sub,false,center)
     a.button(c,pasteInside,cx-107,362,214,tr("Paste log   Ctrl+V","Dán log   Ctrl+V"),true,copyConfig,h=46)
     c.label(tr("Plain text up to 2 MiB","Văn bản tối đa 2 MiB"),x+16,416,w-32,24,13,soft,false,center)
-    c.box(x,505,w,150,0xff142f30'u32,17,0xff28504b'u32)
+    c.box(x,505,w,150,tone(0xffe2f4f4'u32,0xff142f30'u32),17,tone(0xffc3e6e2'u32,0xff28504b'u32))
     c.icon(security,x+26,535,accent,30)
     c.label(tr("Only on this device","Chỉ xử lý trên máy"),x+75,522,w-99,42,18,ink,true)
     c.label(tr("Your clipboard is read only when you paste. Nothing is sent to an AI app.","Chỉ đọc bộ nhớ tạm khi bạn dán. Không tự gửi nội dung cho AI."),x+76,568,w-96,29,14,sub)
     c.label(tr("Leaving this page clears the preview. Review the result before sharing.","Rời trang sẽ xóa bản xem trước. Hãy kiểm tra trước khi chia sẻ."),x+76,597,w-96,29,14,sub)
     return
-  let stats=compareSizes(a.log.raw.len,a.log.filtered.len,a.bytes)
+  let stats=if a.bytes:compareSizes(a.log.raw.len,a.log.filtered.len,true) else:a.log.comparison
   c.comparisonChart(x,110,w,stats,a.progress(a.animAt,550),a.bytes)
   c.box(x,306,w,282,panel,16,edge)
   c.label(tr("Filtered preview","Xem trước"),x+22,319,w-325,32,17,ink,true)
@@ -308,27 +362,58 @@ proc logPage(a:var App,c:Canvas,w:int) =
 proc activityPage(a:var App,c:Canvas,w:int) =
   let x=mainX
   c.box(x,112,w,243,panel,16,edge)
-  c.label(tr("Savings","Mức tiết kiệm"),x+22,126,w-210,32,18,ink,true)
-  a.button(c,units,x+w-140,126,120,if a.bytes:tr("Show tokens","Xem token") else:tr("Show bytes","Xem byte"),h=32)
-  let cols = [x+22,x+w-399,x+w-274,x+w-145]
-  for j,txt in [tr("Operation","Thao tác"),tr("Original","Ban đầu"),tr("Returned","Trả về"),tr("Saved","Tiết kiệm")]:
-    c.label(txt,cols[j],171,if j==0:200 else:118,26,13,sub,false,if j==0:left else:right)
-  for i,row in a.visibleStats().breakdown(a.bytes):
-    let y=201+36*i
-    c.box(x+22,y,w-44,1,edge)
-    c.label([tr("File reads","Đọc tệp"),tr("Code extracts","Trích mã"),tr("Log filtering","Lọc log"),tr("Other","Chưa phân loại")][i],cols[0],y,181,36,14,ink)
-    for j,n in [row.input,row.output,row.saved]:
-      let value = if j==2 and row.extra>0: "−" & number(row.extra) else: number(n)
-      c.label(value,cols[j+1],y,118,36,14,if j==2:accent else:ink,j==2,right)
+  let history=a.period>0
+  c.label(if history: tr("MCP reply tokens","Token MCP trả về") else: tr("Savings","Mức tiết kiệm"),x+22,126,w-392,32,17,ink,true)
+  for i,name in [tr("Savings","Tiết kiệm"),tr("24 h","24 giờ"),tr("7 d","7 ngày"),tr("30 d","30 ngày")]:
+    let id=Action(ord(breakdownTab)+i)
+    let xx=x+w-350+i*82
+    a.zone(c,id,xx,126,78,32)
+    c.box(xx,126,78,32,a.toned(id,if i==a.period:teal else:bg),8)
+    c.label(name,xx,126,78,32,13,if i==a.period:accent else:sub,true,center)
+  if history:
+    let n=[0,24,7,30][a.period]
+    let grow=a.progress(a.animAt,580)
+    var peak,total:int64
+    template sample(i:int):int64 = (if n==24:a.data.hours[i] else:a.data.days[30-n+i])
+    for i in 0..<n:
+      peak=max(peak,sample(i))
+      total+=sample(i)
+    let gap=(w-48) div n
+    let wide=min(50,gap*2 div 3)
+    c.label(number(total) & " tokens  ·  o200k_base",x+22,164,w-44,26,14,accent,true)
+    for i in 0..3: c.box(x+22,198+36*i,w-44,1,edge)
+    for i in 0..<n:
+      let h=max(2,int(round(grow*108*sample(i).float/max(1'i64,peak).float)))
+      let xx=x+w div 2-(n*gap) div 2+gap*i+(gap-wide) div 2
+      c.box(xx,307-h,wide,h,if sample(i)>0:accent else:soft,min(5,h div 2))
+    if peak==0:
+      c.label(tr("No MCP replies recorded in this period.","Chưa ghi nhận phản hồi MCP trong khoảng này."),x+25,232,w-50,38,14,sub,false,center)
+    c.label([ "",tr("24 hours ago","24 giờ trước"),tr("7 days ago","7 ngày trước"),tr("30 days ago","30 ngày trước")][a.period],x+22,314,190,28,13,sub)
+    c.label(tr("Now","Hiện tại"),x+w-187,314,165,28,13,sub,false,right)
+  else:
+    a.button(c,units,x+151,126,116,if a.bytes:tr("Show tokens","Xem token") else:tr("Show bytes","Xem byte"),h=32)
+    let cols = [x+22,x+w-399,x+w-274,x+w-145]
+    for j,txt in [tr("Operation","Thao tác"),tr("Original","Ban đầu"),tr("Returned","Trả về"),tr("Saved","Tiết kiệm")]:
+      c.label(txt,cols[j],171,if j==0:200 else:118,26,13,sub,false,if j==0:left else:right)
+    for i,row in a.visibleStats().breakdown(a.bytes):
+      let y=201+36*i
+      c.box(x+22,y,w-44,1,edge)
+      c.label([tr("File reads","Đọc tệp"),tr("Code extracts","Trích mã"),tr("Log filtering","Lọc log"),tr("Other","Chưa phân loại")][i],cols[0],y,181,36,14,ink)
+      for j,n in [row.input,row.output,row.saved]:
+        let value = if j==2 and row.extra>0: "−" & number(row.extra) else: number(n)
+        c.label(value,cols[j+1],y,118,36,14,if j==2:accent else:ink,j==2,right)
   c.box(x,371,w,292,panel,16,edge)
   c.label(tr("Recent activity","Hoạt động gần đây"),x+22,390,289,30,18,ink,true)
+  let counts=if history:a.stats else:a.visibleStats()
+  let repeats=number(counts.repeatedReads) & tr(" repeated reads"," lượt đọc lặp")
+  c.label(repeats,x+w-327,390,303,30,14,if counts.repeatedReads>0:amber else:sub,true,right)
   if a.engine.controls.privateMode:
     c.label(tr("Recording is off","Đã tắt ghi thống kê"),x+23,432,w-46,30,14,amber)
-  elif a.recent.len==0 or (a.sinceOpen and a.visibleStats().mcpCalls==0):
+  elif a.recent.len==0 or (not history and a.sinceOpen and a.visibleStats().mcpCalls==0):
     c.label(tr("No MCP calls recorded for this project.","Chưa có lượt gọi MCP trong dự án này."),x+23,432,w-46,30,14,sub)
   else:
     for i,event in a.recent:
-      if i>=5 or (a.sinceOpen and event.stamp<=a.baseline.lastMcpAt): break
+      if i>=5 or (not history and a.sinceOpen and event.stamp<=a.baseline.lastMcpAt): break
       let y=429+i*37
       c.box(x+22,y,w-44,1,edge)
       c.dot(x+27,y+19,4,if event.errors>0:amber else:accent)
@@ -336,10 +421,15 @@ proc activityPage(a:var App,c:Canvas,w:int) =
       c.label(info,x+42,y,w-421,37,14,ink,true,mono=true)
       c.label(if event.errors<0:tr("Latest call","Lần gọi gần nhất") else: number(event.calls) & tr((if event.calls==1:" call  ·  " else:" calls  ·  ")," lượt  ·  ") & number(event.errors) & tr((if event.errors==1:" error" else:" errors")," lỗi"),x+w-368,y,171,37,13,sub,false,right)
       c.label(whenCalled(event.stamp),x+w-182,y,155,37,14,sub,false,right)
-  let counts=a.visibleStats()
-  let summary=tr("Index   ·   ","Chỉ mục   ·   ") & number(counts.analyzed) & tr(" parsed   /   "," đã phân tích   /   ") &
-    number(counts.indexHits) & tr(" reused   /   "," dùng lại   /   ") & number(counts.diskHits) & tr(" from disk"," từ ổ đĩa")
+  let summary="Desktop CPU  " & (a.cpu.float/10).formatFloat(ffDecimal,1) & "%     RAM  " & $a.ram & " MiB     " &
+    tr("Index  ","Chỉ mục  ") & number((a.data.indexSize+1023) div 1024) & " KiB     " &
+    number(counts.hits) & tr(" cache hits"," lượt dùng cache") & "     " & number(counts.mcpErrors) & tr(" MCP errors"," lỗi MCP")
   c.label(summary,x+22,622,w-44,28,13,sub)
+
+proc row(a:var App,c:Canvas,id:Action,x,y,w:int,title,subtitle:string,on:bool) =
+  c.label(title,x+22,y+4,w-120,26,16,ink,true)
+  c.label(subtitle,x+22,y+30,w-122,23,13,sub)
+  a.toggle(c,id,x+w-69,y+17,on)
 
 proc connectPage(a:var App,c:Canvas,w:int) =
   let x=mainX
@@ -354,13 +444,14 @@ proc connectPage(a:var App,c:Canvas,w:int) =
     let color=if sel:accent else:ink
     a.zone(c,id,bx,y,col,62)
     c.box(bx,y,col,62,a.toned(id,if sel:teal else:panel),13,if sel:accent else:edge)
-    c.label(["◎","◈","<>","✳","✳","{ }"][i],bx+11,y+7,36,46,19,[ink,accent,blue,amber,amber,lilac][i],true,center)
-    c.label(ClientNames[i],bx+53,y,col-58,62,15,color,true)
+    c.clientMark(i,bx+15,y+19)
+    c.label(ClientNames[i],bx+52,y+6,col-58,26,15,color,true)
+    c.label(a.stateLabel(i),bx+52,y+31,col-58,22,12,if a.online[i]:accent else:sub)
   let sel=a.selected
   c.box(x,307,w,356,panel,16,edge)
   c.label(ClientNames[ord(sel)],x+23,323,w-260,36,21,ink,true)
-  let status=if a.linked and sel==codex: tr("Instructions added","Đã có hướng dẫn") elif a.linked: tr("Configured","Đã cấu hình") else: "MCP   /   stdio"
-  c.label(status,x+w-208,323,184,36,14,(if a.linked:accent else:sub),true,right)
+  let status=a.stateLabel(ord(sel))
+  c.label(status,x+w-208,323,184,36,14,(if a.online[ord(sel)]:accent else:sub),true,right)
   let manual=sel==generic
   let path=if sel==codex:tr("Register via the Codex CLI and update AGENTS.md for this project.","Đăng ký với Codex CLI và cập nhật AGENTS.md trong dự án.")
            elif manual:tr("Paste the JSON or launch command into your MCP client.","Dán cấu hình JSON hoặc lệnh khởi chạy vào ứng dụng hỗ trợ MCP.")
@@ -378,16 +469,16 @@ proc connectPage(a:var App,c:Canvas,w:int) =
     a.button(c,integrate,x+22,545,160,tr("Connect","Tích hợp"),true,integrate)
     if a.linked: a.button(c,unlink,x+194,545,165,if sel==codex:tr("Remove rules","Gỡ hướng dẫn") else:tr("Disconnect","Gỡ cấu hình"))
     a.button(c,copyConfig,x+(if a.linked:371 else:194),545,193,if sel==codex:tr("Copy command","Sao chép lệnh") else:tr("Copy JSON","Sao chép JSON"),false,copyConfig)
-  c.label(if manual:tr("Your client must support running a local MCP server.","Ứng dụng cần hỗ trợ chạy máy chủ cục bộ.") elif sel==claudeDesktop:tr("Applies to this Windows account. Restart Claude after saving.","Cấu hình áp dụng cho tài khoản Windows này. Mở lại Claude sau khi lưu.") else:tr("After saving, reopen the project or start a new chat.","Sau khi lưu, mở lại dự án hoặc bắt đầu phiên trò chuyện mới."),x+23,600,w-46,36,14,sub)
-
-proc row(a:var App,c:Canvas,id:Action,x,y,w:int,title,subtitle:string,on:bool) =
-  c.label(title,x+22,y+4,w-120,26,16,ink,true)
-  c.label(subtitle,x+22,y+30,w-122,23,13,sub)
-  a.toggle(c,id,x+w-69,y+17,on)
+  if sel in {codex,cursor,claudeCode}:
+    a.row(c,hookSwitch,x,592,w,tr("Filter builds and tests","Lọc log build và test"),tr("Project hook · restart the client after saving","Hook cho dự án · mở lại ứng dụng sau khi lưu"),a.hooked[ord(sel)])
+  else:
+    c.label(if manual:tr("Your client must support running a local MCP server.","Ứng dụng cần hỗ trợ chạy máy chủ cục bộ.") elif sel==claudeDesktop:tr("Applies to this Windows account. Restart Claude after saving.","Cấu hình áp dụng cho tài khoản Windows này. Mở lại Claude sau khi lưu.") else:tr("After saving, reopen the project or start a new chat.","Sau khi lưu, mở lại dự án hoặc bắt đầu phiên trò chuyện mới."),x+23,600,w-46,36,14,sub)
 
 proc preferencesPage(a:var App,c:Canvas,w:int) =
   let x=mainX
   c.label(tr("Application","Ứng dụng"),x,102,w,32,17,ink,true)
+  c.label(tr("Automatic updates","Tự động cập nhật"),x+w-344,100,252,34,14,sub,true,right)
+  a.toggle(c,autoSwitch,x+w-69,105,a.prefs.autoUpdate)
   c.box(x,142,w,184,panel,16,edge)
   a.row(c,motionSwitch,x,143,w,tr("Animations","Hiệu ứng chuyển động"),tr("Animate page transitions, charts and switches","Chuyển trang, biểu đồ và công tắc"),not a.prefs.reduceMotion)
   a.row(c,traySwitch,x,204,w,tr("Close to system tray","Thu về khay khi đóng"),tr("Click the LyraCore tray icon to reopen the app","Nhấp vào biểu tượng LyraCore để mở lại"),a.prefs.minimizeToTray)
@@ -410,14 +501,14 @@ proc preferencesPage(a:var App,c:Canvas,w:int) =
 
 proc privacyPage(a:var App,c:Canvas,w:int) =
   let x=mainX
-  c.box(x,112,w,146,0xff183e39'u32,18,0xff2d554e'u32,0xff10292e'u32)
+  c.box(x,112,w,146,tone(0xffd2f7eb'u32,0xff183e39'u32),18,tone(0xffb4dfd4'u32,0xff2d554e'u32),tone(0xffecf9fa'u32,0xff10292e'u32))
   c.icon(security,x+29,158,accent,52)
   c.label(tr("Your data stays on your device","Dữ liệu nằm trên máy bạn"),x+108,135,w-124,42,23,ink,true)
-  c.label(tr("LyraCore sends no code, logs or usage data to its developers.","LyraCore không gửi mã, log hay số liệu sử dụng về nhà phát triển."),x+109,180,w-132,33,15,0xffb5dfd1'u32)
+  c.label(tr("LyraCore sends no code, logs or usage data to its developers.","LyraCore không gửi mã, log hay số liệu sử dụng về nhà phát triển."),x+109,180,w-132,33,15,tone(0xff315c50'u32,0xffb5dfd1'u32))
   c.box(x,275,w,386,panel,16,edge)
   let items=[
-    (tr("No tracking","Không theo dõi"),tr("No ads, behavioral tracking or online crash reports.","Ứng dụng không có quảng cáo, đo hành vi hay báo lỗi trực tuyến."),tr("The desktop app reads local data and opens no network ports.","Giao diện đọc dữ liệu cục bộ, không mở cổng mạng.")),
-    (tr("Local storage","Dữ liệu cục bộ"),tr("Saved locally are your folder, settings, counts, last call time and tool name.","LyraCore nhớ thư mục, cài đặt, số lượt, thời điểm và tên công cụ gần nhất."),tr("The optional index can contain snippets. Clear it in Settings.","Chỉ mục tùy chọn có thể chứa đoạn mã. Bạn có thể xóa trong Cài đặt.")),
+    (tr("No tracking","Không theo dõi"),tr("No ads, behavioral tracking or online crash reports.","Ứng dụng không có quảng cáo, đo hành vi hay báo lỗi trực tuyến."),tr("Update checks contact GitHub only if you request or enable them.","Chỉ liên hệ GitHub khi bạn yêu cầu kiểm tra hoặc bật tự cập nhật.")),
+    (tr("Local storage","Dữ liệu cục bộ"),tr("Local data includes recent folders, settings, app categories and tool counts.","Máy lưu dự án gần đây, cài đặt, nhóm ứng dụng và thống kê công cụ."),tr("The optional index can contain snippets. Clear it in Settings.","Chỉ mục tùy chọn có thể chứa đoạn mã. Bạn có thể xóa trong Cài đặt.")),
     (tr("Connected AI apps","Ứng dụng AI do bạn kết nối"),tr("Your MCP client receives the tool results it requests, which may include code.","Ứng dụng MCP nhận kết quả mà nó yêu cầu, có thể gồm mã nguồn."),tr("Its provider determines how that app handles or transmits results.","Cách ứng dụng đó xử lý hoặc gửi dữ liệu phụ thuộc vào nhà cung cấp."))]
   for i,item in items:
     let y=294+i*100
@@ -428,6 +519,7 @@ proc privacyPage(a:var App,c:Canvas,w:int) =
   a.button(c,dataOptions,x+54,605,185,tr("Manage data","Quản lý dữ liệu"),false,options)
 
 proc draw*(a:var App,c:Canvas) =
+  light=a.prefs.light
   a.zones.setLen(0)
   c.clear(bg)
   a.sidebar(c)
@@ -435,7 +527,7 @@ proc draw*(a:var App,c:Canvas) =
   let slide=int(round(12*(1-a.progress(a.animAt,240))))
   c.slide(slide)
   a.header(c,w)
-  if not a.active and a.view notin {preferences,privacy,filterView}:
+  if not a.active and a.view notin {preferences,privacy,filterView,projects}:
     c.box(mainX,112,w,500,panel,19,edge)
     for j in 0..19:
       var wave:array[100,P]
@@ -455,6 +547,7 @@ proc draw*(a:var App,c:Canvas) =
     of activity:a.activityPage(c,w)
     of filterView:a.logPage(c,w)
     of connections:a.connectPage(c,w)
+    of projects:a.projectsPage(c,w)
     of preferences:a.preferencesPage(c,w)
     of privacy:a.privacyPage(c,w)
   c.slide(-slide)

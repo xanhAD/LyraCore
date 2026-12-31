@@ -17,6 +17,7 @@ proc execute*(e: Engine, op: Operation): Outcome =
   let limit = a{"max_results"}.getInt(25)
   let nth = a{"occurrence"}.getInt
   var sourceBytes = -1
+  var rawSource=""
   case op.action
   of Action.readView:
     result.text = e.readSmart(file, a{"start_line"}.getInt, a{"end_line"}.getInt,
@@ -28,10 +29,13 @@ proc execute*(e: Engine, op: Operation): Outcome =
     let text = readText(path, MaxSource)
     result.text = outline(text,e.indexFile(path,text))
     sourceBytes = text.len
+    rawSource=text
   of Action.locateName:
     result.text = e.findSymbol(query,root,a{"exact"}.getBool,a{"max_results"}.getInt(15))
   of Action.traceName: result.text = e.search(sym,root,limit)
   of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool)
+  of Action.taskContext:
+    result.text=e.taskContext(query,root,a{"max_results"}.getInt(4))
   of Action.symbolContext:
     result.text = e.traceContext(sym,root,limit,a{"include_body"}.getBool,a{"force_full"}.getBool)
   of Action.listPaths:
@@ -56,12 +60,14 @@ proc execute*(e: Engine, op: Operation): Outcome =
     let repeated=e.views.seenResult($op.action & $args,result.text)
     const cached="[CACHED] unchanged, force_full to restore"
     if repeated and not a{"force_full"}.getBool and result.text.len>cached.len:
-      if sourceBytes<0: sourceBytes=result.text.len
+      if sourceBytes<0:
+        sourceBytes=result.text.len
+        rawSource=result.text
       result.text=cached
       inc e.counts.hits
     elif not a{"force_full"}.getBool:
       result.text=compactReply(result.text)
-  if sourceBytes>=0: e.measure(sourceBytes,result.text,extraction)
+  if sourceBytes>=0: e.measure(sourceBytes,result.text,extraction,rawSource)
 
 proc invoke*(e: Engine, name: string, args: JsonNode): Outcome =
   defer: e.saveStats()

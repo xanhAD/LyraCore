@@ -1,9 +1,9 @@
 ## Per-client read baselines. A persistent symbol index can be enabled explicitly.
-import std/[os, strutils, tables, times, algorithm, jsonutils]
+import std/[os, strutils, tables, times, algorithm, jsonutils, atomics]
 {.push warning[Deprecated]: off.}
 import std/sha1
 {.pop.}
-import workspace, views
+import workspace, views, tokenizer
 import ../analysis/symbols
 
 type
@@ -18,9 +18,16 @@ type
     reads*, hits*, diffs*, analyzed*, indexHits*, inputBytes*, outputBytes*: int64
     mcpCalls*, mcpErrors*, lastMcpAt*: int64
     readIn*, readOut*, extractIn*, extractOut*, logIn*, logOut*: int64
-    diskHits*: int64
+    diskHits*, repeatedReads*, mcpTokens*, tokenSamples*: int64
+    readTin*, readTout*, extractTin*, extractTout*, logTin*, logTout*: int64
     lastTool*, lastVersion*: string
     lastReplyBytes*, mcpBytes*, measuredCalls*: int64
+  ReportData* = object
+    total*: Counts
+    apps*: array[6,Counts]
+    hours*: array[24,int64]
+    days*: array[30,int64]
+    indexSize*: int64
   IndexEntry* = ref object
     key: string
     items*: seq[Symbol]
@@ -28,7 +35,11 @@ type
     complete*: bool
   Engine* = ref object
     w*: Workspace
-    counts*: Counts
+    counts*,bucketBase*,lastSaved*: Counts
+    bucket*:int64
+    slot*:int
+    liveHandle*:pointer
+    serving*:bool
     controls*: Controls
     views*: ViewStore
     index: Table[string, IndexEntry]
@@ -49,12 +60,15 @@ proc readControls*(e: Engine): Controls =
 proc setControls*(e: Engine, value: Controls) =
   atomicWrite(e.project / "controls.json", $toJson(value))
 
-proc revision*(): string = $getTime().toUnix & "-" & $getTime().nanosecond & "-" & $getCurrentProcessId()
+var serial:Atomic[int]
+proc revision*():string =
+  let now=getTime()
+  $now.toUnix & "-" & $now.nanosecond & "-" & $getCurrentProcessId() & "-" & $serial.fetchAdd(1)
 
 proc newEngine*(w: Workspace): Engine =
-  result = Engine(w: w)
+  result = Engine(w: w,slot: -1)
   result.project = w.state / digest(w.root)
-  let id = $getCurrentProcessId() & "-" & $getTime().toUnix & "-" & $getTime().nanosecond
+  let id=revision()
   result.record = result.project / "stats" / (id & ".json")
   result.controls = result.readControls()
 
@@ -70,6 +84,9 @@ proc syncControls*(e: Engine): bool =
     e.indexBytes = 0
   if next.reset != e.controls.reset or next.privateMode != e.controls.privateMode:
     e.counts = Counts()
+    e.bucketBase=Counts()
+    e.lastSaved=Counts()
+    e.bucket=0
     e.record = e.project / "stats" / (revision() & ".json")
   e.controls = next
   not next.paused
@@ -86,15 +103,33 @@ proc remember*(e: Engine, enabled: bool) =
     e.setControls(settings)
   discard e.syncControls()
 
+proc since*(now, baseline: Counts): Counts
+
 proc saveStats*(e: Engine) =
   if e.controls.privateMode: return
   try:
     let latest = e.readControls()
     if latest.privateMode or latest.reset != e.controls.reset: return
-    atomicWrite(e.record, $toJson(e.counts))
+    let stamp=getTime().toUnix div 3600
+    if e.bucket!=0 and e.bucket!=stamp:
+      e.bucketBase=e.lastSaved
+      e.record=e.project / "stats" / (revision() & ".json")
+    e.bucket=stamp
+    let record=toJson(e.counts.since(e.bucketBase))
+    record["client"]= %e.slot
+    record["hour"]= %stamp
+    atomicWrite(e.record,$record)
+    e.lastSaved=e.counts
   except CatchableError: discard # a read-only environment must still work
 
-proc noteMcpCall*(e: Engine, name: string, failed: bool, replyBytes: int) =
+proc startBucket*(e:Engine) =
+  let hour=getTime().toUnix div 3600
+  if e.bucket!=0 and e.bucket!=hour:
+    e.bucketBase=e.counts
+    e.record=e.project / "stats" / (revision() & ".json")
+  e.bucket=hour
+
+proc noteMcpCall*(e: Engine, name: string, failed: bool, replyBytes: int, tokens=0'i64) =
   ## Only numeric metrics, protocol tool name, timestamp and server version.
   inc e.counts.mcpCalls
   if failed: inc e.counts.mcpErrors
@@ -102,26 +137,49 @@ proc noteMcpCall*(e: Engine, name: string, failed: bool, replyBytes: int) =
   e.counts.lastVersion = Version
   e.counts.lastReplyBytes = replyBytes
   e.counts.mcpBytes += replyBytes
+  e.counts.mcpTokens += tokens
   inc e.counts.measuredCalls
   e.counts.lastMcpAt = (epochTime() * 1000).int64
   e.saveStats()
 
-proc totals*(e: Engine): Counts =
+proc addRecord(c:var Counts,record:JsonNode) =
+  for field,value in fieldPairs(c):
+    when value is int64 and field notin ["lastMcpAt","lastReplyBytes"]:
+      let n=record{field}.getBiggestInt(0)
+      if n>0 and n<=high(int64)-value: value+=n
+  let stamp=record{"lastMcpAt"}.getBiggestInt(0)
+  if stamp>c.lastMcpAt and stamp<253402300799000'i64:
+    c.lastMcpAt=stamp
+    c.lastTool=record{"lastTool"}.getStr
+    c.lastVersion=record{"lastVersion"}.getStr
+    c.lastReplyBytes=max(0'i64,record{"lastReplyBytes"}.getBiggestInt(0))
+
+proc reportData*(e:Engine,detail=true):ReportData =
+  let hour=getTime().toUnix div 3600
   for file in walkFiles(e.project / "stats" / "*.json"):
     try:
-      let record = parseJson(readText(file,4096))
-      if record.kind != JObject: continue
-      for field,value in fieldPairs(result):
-        when value is int64 and field notin ["lastMcpAt","lastReplyBytes"]:
-          let n = record{field}.getBiggestInt(0)
-          if n > 0 and n <= high(int64)-value: value += n
-      let stamp = record{"lastMcpAt"}.getBiggestInt(0)
-      if stamp > result.lastMcpAt and stamp < 253402300799000'i64:
-        result.lastMcpAt = stamp
-        result.lastTool = record{"lastTool"}.getStr
-        result.lastVersion = record{"lastVersion"}.getStr
-        result.lastReplyBytes = max(0'i64,record{"lastReplyBytes"}.getBiggestInt(0))
+      if symlinkExists(file): continue
+      let record=parseJson(readText(file,4096))
+      if record.kind!=JObject: continue
+      result.total.addRecord(record)
+      if not detail: continue
+      let slot=record{"client"}.getInt(-1)
+      if slot in 0..5: result.apps[slot].addRecord(record)
+      let stamp=record{"hour"}.getBiggestInt(0)
+      if stamp<=0 or stamp>hour: continue
+      let age=hour-stamp
+      let tokens=record{"mcpTokens"}.getBiggestInt(0)
+      if tokens in 1'i64..1_000_000_000_000'i64:
+        if age<24: result.hours[23-int(age)]+=tokens
+        if age<720: result.days[29-int(age div 24)]+=tokens
     except CatchableError: discard
+  if detail:
+    for file in walkFiles(e.project / "index" / "*.json"):
+      try:
+        if not symlinkExists(file): result.indexSize+=getFileSize(file)
+      except OSError: discard
+
+proc totals*(e:Engine):Counts = e.reportData(false).total
 
 proc since*(now, baseline: Counts): Counts =
   ## Subtract additive counters only. The most recent response is not a sum.
@@ -150,9 +208,14 @@ proc compareSizes*(before, after: int64, asBytes = false): Comparison =
     result.percentSaved = 100.0 * result.saved.float / result.input.float
 
 proc comparison*(c: Counts, asBytes = false): Comparison =
+  if not asBytes and c.tokenSamples>0:
+    return compareSizes(c.readTin+c.extractTin+c.logTin,c.readTout+c.extractTout+c.logTout,true)
   compareSizes(c.inputBytes, c.outputBytes, asBytes)
 
 proc breakdown*(c: Counts, asBytes = false): array[4, Comparison] =
+  if not asBytes and c.tokenSamples>0:
+    return [compareSizes(c.readTin,c.readTout,true),compareSizes(c.extractTin,c.extractTout,true),
+      compareSizes(c.logTin,c.logTout,true),Comparison()]
   # Existing installations only stored total bytes. Keep these as a separate row.
   proc remainder(total, reads, extracts, logs: int64): int64 =
     result = total
@@ -166,7 +229,8 @@ proc breakdown*(c: Counts, asBytes = false): array[4, Comparison] =
    compareSizes(oldIn, oldOut, asBytes)]
 
 proc stats*(c: Counts): string =
-  result = "MCP calls: " & $c.mcpCalls & " (failed: " & $c.mcpErrors & ")" &
+  result = "MCP reply tokens (o200k_base): " & $c.mcpTokens & "\nRepeated reads: " & $c.repeatedReads &
+    "\nMCP calls: " & $c.mcpCalls & " (failed: " & $c.mcpErrors & ")" &
     "\nLast MCP tool: " & c.lastCall &
     "\nTotal Reads: " & $c.reads & "\nHits (Unchanged): " & $c.hits &
     "\nDiffs (Modified): " & $c.diffs & "\nIndex hits: " & $c.indexHits &
@@ -177,12 +241,23 @@ proc stats*(c: Counts): string =
     result.add "\nByte reduction: " & pct.formatFloat(ffDecimal, 1) & "%"
 
   let t = c.comparison()
+  if c.tokenSamples>0:
+    result.add "\no200k_base in/out/saved: " & $t.input & "/" & $t.output & "/" & $t.saved
+    return
   result.add "\nEstimated tokens (in / out): " & $t.input & " / " & $t.output &
     "\nEstimated tokens saved: " & $t.saved & " (" &
     t.percentSaved.formatFloat(ffDecimal, 1) & "%, " & $BytesPerToken & " bytes/token)"
   if t.extra > 0: result.add "\nEstimated extra tokens: " & $t.extra
 
-proc measure*(e: Engine, original: int, output: string, kind: SourceKind) =
+proc measure*(e: Engine, original: int, output: string, kind: SourceKind, raw="") =
+  if raw.len==original and not e.controls.privateMode:
+    let before=tokenCount(raw)
+    let after=tokenCount(output)
+    inc e.counts.tokenSamples
+    case kind
+    of reading: e.counts.readTin+=before; e.counts.readTout+=after
+    of extraction: e.counts.extractTin+=before; e.counts.extractTout+=after
+    of logs: e.counts.logTin+=before; e.counts.logTout+=after
   e.counts.inputBytes += original
   e.counts.outputBytes += output.len
   case kind

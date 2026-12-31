@@ -122,6 +122,7 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
   let lines=text.splitLines
   let count=lines.len-ord(lines.len>1 and lines[^1].len==0 and text.endsWith('\n'))
   var spans: seq[Span]
+  var raw=""
   var original=0
   for part in ranges.split(','):
     var spec="#L" & part.strip
@@ -136,6 +137,8 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
     for i in first..last:
       if i>first: result.add '\n'
       result.add lines[i-1]
+      if i>first: raw.add '\n'
+      raw.add lines[i-1]
       original+=lines[i-1].len+ord(i>first)
       if result.len>MaxReply: fail("Response too large. Select fewer lines")
   inc e.counts.reads
@@ -152,7 +155,8 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool): string =
       if seen and not force and result.len>note.len:
         result=note
         inc e.counts.hits
-  e.measure(original,result,reading)
+  if result.startsWith("[CACHED]"): inc e.counts.repeatedReads
+  e.measure(original,result,reading,raw)
 
 proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     force = false, query = "", symbol = "", occurrence = 0, kind = reading, ranges = ""): string =
@@ -171,6 +175,7 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   var view, shorter: string
   var reused = false
   var original = text.len
+  var baseline=text
   if query.len > 0: view = lookup(text, query)
   elif symbol.len > 0:
     if text.len > MaxSource: fail("Source exceeds 1 MiB. Select a line range")
@@ -222,8 +227,8 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     else: view = text
     # A requested slice is compared against that slice, never the whole file.
     if sliced:
-      original=b-a
-      for i in a..b: original+=lines[i-1].len
+      baseline=lines[a-1..b-1].join("\n")
+      original=baseline.len
     if e.w.compact and view.len < MaxReply and
         (force or view.len<=CompactBytes or b>a):
       let seen=e.views.recordRange(resolved,fileVersion(text),a,b)
@@ -238,7 +243,7 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
       (shorter.len==0 or shorter.len>CompactBytes):
     # Never diff an incomplete preview or mistake an omitted line for a hit.
     result=compactReply(view)
-    e.measure(original,result,kind)
+    e.measure(original,result,kind,baseline)
     return
   view = capped(view)
   let previous = e.views.observe(key,view)
@@ -258,4 +263,5 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
           result=patch
           inc e.counts.diffs
       if reused and result==shorter: inc e.counts.hits
-  e.measure(original, result, kind)
+  if previous.status==identical or reused: inc e.counts.repeatedReads
+  e.measure(original, result, kind,baseline)

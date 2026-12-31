@@ -1,18 +1,21 @@
 import ../app/language
 import std/[os, strutils, times, jsonutils]
-import ../engine/[workspace,state]
-import ../app/[integration,clients]
+import ../engine/[workspace,state,sessions,tokenizer]
+import ../app/[integration,clients,hooks]
 import ../app/terminal
 import native
 
 type
-  View* = enum home,activity,filterView,connections,preferences,privacy
+  View* = enum home,activity,filterView,connections,projects,preferences,privacy
   Action* = enum
-    none,overview,events,cleaner,apps,options,security,choose,swap,play,restart,refresh,
+    none,overview,events,cleaner,apps,projectsNav,options,security,choose,swap,play,restart,refresh,
     units,statsSwitch,memorySwitch,compactSwitch,motionSwitch,traySwitch,loginSwitch,forget,
     clearStats,clearCache,copyConfig,copyCommand,integrate,unlink,hideWindow,
     client0,client1,client2,client3,client4,client5,connectNow,openActivity,dataOptions,englishUI,vietnameseUI,
-    scopeAll,scopeNow,openFilter,pasteInside,pasteLog,copyLog,discardLog,focusLogSwitch
+    scopeAll,scopeNow,openFilter,pasteInside,pasteLog,copyLog,discardLog,focusLogSwitch,
+    lightSwitch,autoSwitch,hookSwitch,breakdownTab,dayPeriod,weekPeriod,monthPeriod,
+    project0,project1,project2,project3,project4,project5,remove0,remove1,remove2,remove3,remove4,remove5,
+    row0,row1,row2,row3,row4,row5
   Zone* = object
     id*:Action
     x*,y*,w*,h*:int
@@ -23,18 +26,35 @@ type
     errors*,replyBytes*:int64
     measured*:bool
   LogBuffer* = object
+    comparison*:Comparison
     raw*,filtered*:string
     preview*:seq[string]
     focus*:bool
   Prefs* = object
     last*:string
+    folders*:seq[string]
+    light*,autoUpdate*:bool
     reduceMotion*,minimizeToTray*,useVietnamese*:bool
+  FolderInfo* = object
+    available*:bool
+    calls*:int64
+    clients*:int
+    stamp:Time
+    path:string
   App* = object
     win*,icon*:H
     view*:View
     engine*:Engine
     prefs*:Prefs
     stats*,baseline*:Counts
+    data*:ReportData
+    appBase*:array[6,Counts]
+    online*,configured*,hooked*:array[6,bool]
+    folders*:array[6,FolderInfo]
+    period*,cpu*,ram*:int
+    lastTime,lastCpu,checked:uint64
+    hour:int64
+    lastIndex:Time
     sinceOpen*:bool
     log*:LogBuffer
     selected*:Client
@@ -50,7 +70,7 @@ type
     width*,height*:int
     scale*:float
 
-template titles*: untyped = [tr("Overview","Tổng quan"),tr("Activity","Hoạt động"),tr("Log filter","Lọc log"),tr("Connections","Kết nối"),tr("Settings","Cài đặt"),tr("Privacy","Quyền riêng tư")]
+template titles*: untyped = [tr("Overview","Tổng quan"),tr("Activity","Hoạt động"),tr("Log filter","Lọc log"),tr("Connections","Kết nối"),tr("Projects","Dự án"),tr("Settings","Cài đặt"),tr("Privacy","Quyền riêng tư")]
 proc sc*(app:App):bool = not app.prefs.reduceMotion and app.systemMotion
 proc active*(app:App):bool = app.engine != nil
 proc current*(app:App):string = (if app.active: app.engine.w.root else: "")
@@ -61,9 +81,23 @@ proc persist*(a:App) =
   if symlinkExists(prefsFile()): fail(tr("Invalid settings path.","Đường dẫn cài đặt không hợp lệ."))
   atomicWrite(prefsFile(), $toJson(a.prefs))
 
+proc rememberFolder(p:var Prefs,path:string) =
+  if path.len==0: return
+  for i,item in p.folders:
+    if cmpPaths(path,item)==0:
+      p.folders.delete(i)
+      break
+  p.folders.insert(path)
+  if p.folders.len>6: p.folders.setLen(6)
+
 proc decodePrefs*(data:JsonNode):Prefs =
   # Upgrades from the original UI retain the project and use English by default.
   result.last=data{"last"}.getStr
+  result.light=data{"light"}.getBool
+  result.autoUpdate=data{"autoUpdate"}.getBool
+  let folders=data{"folders"}.getElems
+  for i in countdown(min(folders.len,6)-1,0): result.rememberFolder(folders[i].getStr)
+  result.rememberFolder(result.last)
   result.reduceMotion=data{"reduceMotion"}.getBool
   result.minimizeToTray=data{"minimizeToTray"}.getBool
   result.useVietnamese=data{"useVietnamese"}.getBool
@@ -92,6 +126,7 @@ proc prepareLog*(a:var App,text:string,focus:bool) =
   if text.len==0: fail(tr("Copy a text log first.","Hãy sao chép log văn bản trước."))
   if text.len>2*1024*1024: fail(tr("Paste up to 2 MiB of text.","Chỉ nhận tối đa 2 MiB văn bản."))
   var buf=LogBuffer(raw:text,focus:focus,filtered:summarizeLog(text,focus=focus))
+  buf.comparison=compareSizes(tokenCount(text),tokenCount(buf.filtered),true)
   for line in buf.filtered.splitLines:
     if line.len>0: buf.preview.add prefix(line,300)
     if buf.preview.len==8: break
@@ -102,21 +137,68 @@ proc stamp(path:string):Time =
   try: result=getLastModificationTime(path)
   except OSError: discard
 
+proc checkClients*(a:var App) =
+  let selected=a.selected
+  for c in Client:
+    a.selected=c
+    a.configured[ord(c)]=a.wired()
+    if c in {codex,cursor,claudeCode} and a.active:
+      a.hooked[ord(c)]=c.containsHook(a.current,cli())
+  a.selected=selected
+  a.linked=a.configured[ord(selected)]
+  a.checked=GetTickCount64()
+
+proc checkFolders*(a:var App):bool =
+  for i,path in a.prefs.folders:
+    let prev=a.folders[i]
+    var info=FolderInfo(path:path)
+    try:
+      if localFolder(path) and dirExists(path):
+        let e=if path==a.current:a.engine else:newEngine(newWorkspace(path))
+        info.available=true
+        info.stamp=stamp(e.project / "stats")
+        info.calls=if prev.path==path and prev.stamp==info.stamp:prev.calls else:e.totals().mcpCalls
+        for j in 0..5:
+          if connected(e.project,j): inc info.clients
+    except CatchableError: discard
+    if info!=prev:
+      result=true
+      a.folders[i]=info
+
 proc inspect*(a:var App,force=false):bool =
+  result=resources(a.lastTime,a.lastCpu,a.cpu,a.ram)
+  if a.view==projects and a.checkFolders(): result=true
   if not a.active: return
+  for i in 0..5:
+    let live=connected(a.engine.project,i)
+    if a.online[i]!=live:
+      a.online[i]=live
+      result=true
+  if force or GetTickCount64()-a.checked>10000:
+    let before=a.configured
+    let hooksBefore=a.hooked
+    a.checkClients()
+    result=result or before!=a.configured or hooksBefore!=a.hooked
   let changed=stamp(a.engine.project / "stats")
   let options=stamp(a.engine.project / "controls.json")
-  if not force and changed==a.lastStats and options==a.lastOptions: return
+  let index=stamp(a.engine.project / "index")
+  let hour=getTime().toUnix div 3600
+  if not force and changed==a.lastStats and options==a.lastOptions and index==a.lastIndex and a.hour==hour: return
+  a.hour=hour
+  a.lastIndex=index
   a.lastStats=changed
   a.lastOptions=options
   let before=a.engine.controls
   let next=a.engine.readControls()
   a.engine.controls=next
-  let c=a.engine.totals()
-  result = a.stats!=c or before!=next
+  let report=a.engine.reportData()
+  let c=report.total
+  result=result or report!=a.data or before!=next
+  a.data=report
   if c.mcpCalls<a.stats.mcpCalls or c.lastMcpAt<a.stats.lastMcpAt:
     a.recent.setLen(0)
     a.baseline=Counts()
+    a.appBase=default(array[6,Counts])
   if c.lastMcpAt>0 and (c.lastMcpAt!=a.stats.lastMcpAt or c.mcpCalls!=a.stats.mcpCalls):
     let diff=if a.stats.lastMcpAt==0: 1'i64 else: max(1'i64,c.mcpCalls-a.stats.mcpCalls)
     let errors=if a.stats.lastMcpAt==0: -1'i64 else: max(0'i64,c.mcpErrors-a.stats.mcpErrors)
@@ -134,11 +216,12 @@ proc selectProject*(a:var App,path:string,remember=true) =
   a.sinceOpen=false
   a.stats=Counts()
   a.recent.setLen(0)
-  a.linked=a.wired()
   discard a.inspect(true)
   a.baseline=a.stats
+  a.appBase=a.data.apps
   if remember:
     a.prefs.last=w.root
+    a.prefs.rememberFolder(w.root)
     a.persist()
 
 proc mark*(a:var App,value:string) =
@@ -208,7 +291,7 @@ proc install*(a:var App,remove:bool) =
     else: discard a.engine.w.setup(cli())
   of generic: return
   else: discard a.selected.updateConfig(a.current,cli(),remove)
-  a.linked=a.wired()
+  a.checkClients()
   a.mark(if remove: tr("Project configuration removed","Đã gỡ cấu hình của dự án") else: tr("Saved. Start a new session in your MCP client.","Đã lưu. Mở phiên mới trong ứng dụng MCP."))
 
 proc hit*(a:App,x,y:int):Action =
@@ -219,7 +302,8 @@ proc jump*(a:var App,v:View) =
   if a.view==filterView and v!=filterView: a.log=LogBuffer()
   a.oldNav=ord(a.view)
   a.view=v
-  if v==connections: a.linked=a.wired()
+  if v==connections: a.checkClients()
+  if v==projects: discard a.checkFolders()
   a.hover=none
   a.focus=none
   a.animAt=GetTickCount64()

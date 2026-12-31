@@ -98,7 +98,7 @@ proc summarizeLog*(text: string, mode = "auto", failed = false, compact = true,
 
 proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false, focus = false): string =
   result = summarizeLog(text,mode,failed,e.w.compact,focus)
-  e.measure(text.len, result, logs)
+  e.measure(text.len, result, logs,text)
 
 proc commandOutput*(e:Engine,log:string,code:int):string =
   ## Reduce build/test output at the process boundary, before transport.

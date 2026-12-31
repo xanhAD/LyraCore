@@ -101,7 +101,7 @@ proc page*(c: Counts, project: string, asBytes = false): string =
     result.add """<span class="more">Tăng """ & number(t.extra) & " " & unit & "</span>"
   else:
     result.add """<span class="saving">↓ """ & t.percentSaved.formatFloat(ffDecimal,1).replace('.',',') &
-      "%</span>" & (if asBytes: "So với nội dung gốc" else: "Ước tính trên toàn dự án")
+      "%</span>" & (if asBytes: "So với nội dung gốc" elif c.tokenSamples>0: "Theo o200k_base" else: "Ước tính trên toàn dự án")
   result.add """</div></div><div class="chart">""" & bar("Nội dung gốc",t.input,scale) &
     bar("LyraCore trả về",t.output,scale) & """</div></section><section class="metrics">""" &
     cell("Lượt gọi MCP","M2 12h5l3-8 4 16 3-8h5",c.mcpCalls) &
@@ -129,7 +129,9 @@ proc page*(c: Counts, project: string, asBytes = false): string =
   if c.lastMcpAt > 0: result.add fromUnix(c.lastMcpAt div 1000).local.format("HH:mm:ss '·' dd/MM/yyyy")
   result.add """</div></aside></section><footer><p>"""
   if not asBytes:
-    result.add "Ước tính 1 token ≈ " & $BytesPerToken & " byte UTF-8. Số token tính phí tùy mô hình. "
+    if c.tokenSamples>0:
+      result.add "Đếm bằng o200k_base cho dữ liệu mới. Hạn mức AI được tính riêng. "
+    else: result.add "Ước tính 1 token ≈ " & $BytesPerToken & " byte UTF-8. Số token tính phí tùy mô hình. "
   result.add "So sánh toàn bộ tệp hoặc log với phần trả về qua CLI và MCP. " &
     "Cập nhật mỗi 10 giây · " & now().format("HH:mm:ss") &
     """</p><a href="/api/status">Xem JSON ↗</a></footer></main></body></html>"""
@@ -137,8 +139,8 @@ proc page*(c: Counts, project: string, asBytes = false): string =
 proc status*(c: Counts, name: string): JsonNode =
   let rows = c.breakdown()
   %*{"project":name, "version":Version, "metrics":toJson(c),
-     "tokens":toJson(c.comparison()), "bytesPerToken":BytesPerToken,
-     "estimated":true, "tokensByAction":{"read":toJson(rows[0]),"extract":toJson(rows[1]),
+     "tokens":toJson(c.comparison()), "bytesPerToken":(if c.tokenSamples==0:BytesPerToken else:0),
+     "tokenizer":(if c.tokenSamples>0:"o200k_base" else:"legacy"),"estimated":(c.tokenSamples==0), "tokensByAction":{"read":toJson(rows[0]),"extract":toJson(rows[1]),
      "log":toJson(rows[2]),"uncategorized":toJson(rows[3])}}
 
 ## Only two local LyraCore processes cooperate. No HTTP shutdown endpoint or PID lookup.

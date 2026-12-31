@@ -214,3 +214,34 @@ proc setStartup*(enabled:bool) =
   let code = if enabled: RegSetKeyValueW(currentUser(),key,name,1,value,U(2*(value.len+1)))
              else: RegDeleteKeyValueW(currentUser(),key,name)
   if code != 0: raiseOSError(OSErrorCode(code))
+
+type MemoryCounters = object
+  cb,faults:uint32
+  peak,working:uint
+  rest:array[6,uint]
+
+{.push importc,stdcall,dynlib:"kernel32.dll".}
+proc GetCurrentProcess():H
+proc GetProcessTimes(h:H,creation,finish,kernel,user:ptr uint64):int32
+proc GetActiveProcessorCount(group:uint16):uint32
+{.pop.}
+proc GetProcessMemoryInfo(h:H,c:ptr MemoryCounters,n:uint32):int32 {.importc,stdcall,dynlib:"psapi.dll".}
+
+proc resources*(lastTime,lastCpu:var uint64,cpu,ram:var int):bool =
+  let current=GetTickCount64()
+  if current-lastTime<1200 and lastTime!=0: return
+  var c=MemoryCounters(cb:sizeof(MemoryCounters).uint32)
+  var creation,finish,kernel,user:uint64
+  let process=GetCurrentProcess()
+  if GetProcessMemoryInfo(process,addr c,c.cb)!=0:
+    let mb=int(c.working div (1024*1024))
+    result=mb!=ram
+    ram=mb
+  if GetProcessTimes(process,addr creation,addr finish,addr kernel,addr user)!=0:
+    if lastTime!=0 and kernel+user>=lastCpu:
+      let dt=(current-lastTime)*max(1'u64,GetActiveProcessorCount(65535).uint64)
+      let pct=min(1000,int((kernel+user-lastCpu) div (10*dt)))
+      result=result or cpu!=pct
+      cpu=pct
+    lastCpu=kernel+user
+    lastTime=current

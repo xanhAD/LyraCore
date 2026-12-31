@@ -16,13 +16,14 @@ type
     sessionMetrics = "session_metrics"
     searchText = "search_text"
     symbolContext = "symbol_context"
+    taskContext = "task_context"
   Operation* = object
     action*: Action
     args*: JsonNode
   Registry = array[Action,JsonNode]
 
 const CachedTools* = {Action.outlineFile, Action.openDefinition, Action.locateName,
-  Action.traceName, Action.projectBrief, Action.listPaths, Action.searchText, Action.symbolContext}
+  Action.traceName, Action.projectBrief, Action.listPaths, Action.searchText, Action.symbolContext, Action.taskContext}
 
 proc str(desc: string, maxLen = 4096): JsonNode =
   result = %*{"type":"string","minLength":1,"maxLength":maxLen}
@@ -68,7 +69,7 @@ proc descriptors(): Registry =
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
     [])
   register(Action.projectBrief,"Ranked files and symbols.",
-    {"root_path":root,"max_tokens":num(32,50000,"4 bytes/token"),
+    {"root_path":root,"max_tokens":num(32,50000,"o200k_base text tokens"),
     "focus_files":{"description":"Prioritize these paths",
       "maxItems":100,"type":"array","items":file}},[])
   register(Action.listPaths,"Project file tree.",
@@ -77,6 +78,8 @@ proc descriptors(): Registry =
   register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
+  register(Action.taskContext,"Rank relevant code for a task. Include identifiers or file keywords.",
+    {"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
   register(Action.symbolContext,"Find definitions and uses. include_body adds a unique implementation.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit,"include_body":{"type":"boolean"}},["symbol_name"])
 

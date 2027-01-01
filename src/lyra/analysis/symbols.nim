@@ -305,3 +305,29 @@ proc symbolSelection*(text, ext, name: string, occurrence:int, symbols:seq[Symbo
 
 proc symbolText*(text, ext, name: string, occurrence = 0): string =
   symbolSelection(text,ext,name,occurrence,parseSymbols(text.splitLines,ext)).body
+
+proc callsName*(code:seq[string],line:int,ext,name:string):bool =
+  ## Only inspect masked source. A reference in a binding or an expression
+  ## is not necessarily a call. Recognize f(...), obj.f (...) and f[T](...).
+  let row=code[line]
+  var i=0
+  while i<row.len:
+    if row[i] notin IdStart:
+      inc i
+      continue
+    let first=i
+    while i<row.len and row[i] in IdChar: inc i
+    if not sameName(row[first..<i],name,ext): continue
+    var j=i
+    while j<row.len and row[j] in Whitespace: inc j
+    # Nim allows calls with the receiver as the only argument, e.g. x.total.
+    # Field access has the same spelling, so these are candidate uses.
+    if ext in NimExt and first>0 and row[first-1]=='.' and
+        (j==row.len or row[j] in {',',')',']','}','.'}): return true
+    if j<row.len and row[j]=='[' and ext in NimExt:
+      let close=row.find(']',j)
+      if close>=0: j=close+1
+    if j+1<row.len and row[j]=='?' and row[j+1]=='.': j+=2
+    while j<row.len and row[j] in Whitespace: inc j
+    if j<row.len and row[j]=='(': return true
+    if j==row.len and line+1<code.len and code[line+1].strip.startsWith("("): return true

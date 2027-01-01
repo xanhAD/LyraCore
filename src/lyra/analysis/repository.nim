@@ -431,16 +431,15 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
 type Match=tuple[score:int,label,body:string,part:Fragment,ident:string,ending:int]
 
 proc inspectRanked(e:Engine,best:seq[Match],terms:seq[string],root:string,
-                   budget:int,parts:ptr seq[Fragment],callsOnly=false):string =
+                   budget:int,parts:ptr seq[Fragment],callsOnly=false,targets:seq[string]= @[]):string =
   ## Return the declaration when it fits. For large definitions use the
   ## signature and a window around the most relevant matching line.
   let cap=if budget<=0:MaxReply else:budget
-  let main=best[0]
   var shown:seq[Fragment]
-  var names:seq[string]
+  var names=targets
   var fileTexts=initTable[string,string]()
   for hit in best:
-    if hit.score*2<main.score or shown.len>=4: break
+    if hit.score*2<best[0].score or shown.len>=4: break
     var h=hit.part
     let name=h.path.relativePath(e.w.root).slash
     let path=e.w.resolve(name)
@@ -501,6 +500,7 @@ proc inspectRanked(e:Engine,best:seq[Match],terms:seq[string],root:string,
     let idx=e.indexSource(path,text)
     var lines:seq[string]
     var stamp:FileStamp
+    var code:seq[string]
     for index,symbol in names:
       if samples[index].len>=take: continue
       let rows=idx.referenceLines(text,ext,symbol)
@@ -508,8 +508,10 @@ proc inspectRanked(e:Engine,best:seq[Match],terms:seq[string],root:string,
       if lines.len==0:
         lines=text.splitLines
         stamp=fileVersion(text)
+        if callsOnly: code=masked(lines,ext)
       for row in rows:
         if row notin 1..lines.len: continue
+        if callsOnly and not callsName(code,row-1,ext,symbol): continue
         if idx.items.anyIt(it.first==row and sameName(it.name,symbol,ext)): continue
         let inside=shown.anyIt(it.path==path and row in it.first..it.last)
         if inside and names.len==1: continue
@@ -583,6 +585,8 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
   let plan=lookupPlan(query)
   let targeted=plan.words.len>0 and plan.kind!=ranked
   let input=if targeted: plan.words.join(" ") else: query
+  if plan.kind==callers and plan.words.len>0:
+    return e.inspectRanked(@[],@[],root,budget,parts,true,plan.words)
   if plan.kind==locations and plan.words.len==1:
     let located=e.findSymbol(plan.words[0],root,true,limit)
     if not located.startsWith("No definition"): return located

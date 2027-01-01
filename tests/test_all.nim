@@ -1216,6 +1216,15 @@ suite "Targeted requests and local usage diagnostics":
     let e=newEngine(newWorkspace(dir,false,false,cache))
     check tokenCount(e.invoke("task_context",%*{"query":"ai gọi readItem và saveItem","max_tokens":40}).text)<=40
 
+  test "caller lookup excludes homonymous variables, string contents and comments":
+    let dir=temp / "caller-only"
+    createDir(dir)
+    writeFile(dir / "jobs.nim","proc batch() = discard\nlet batch = 7\nlet x = batch + 1 # batch()\necho \"batch()\"\nobj.batch (x)\ndiscard batch[int](1)\necho obj.batch\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let hits=e.invoke("task_context",%*{"query":"ai gọi batch"}).text
+    check "jobs.nim:5" in hits and "jobs.nim:6" in hits and "jobs.nim:7" in hits
+    for bad in ["jobs.nim:1","jobs.nim:2","jobs.nim:3","jobs.nim:4"]: check bad notin hits
+
   test "natural Vietnamese UI and statistics requests rank implementations":
     let dir=temp / "native-search"
     createDir(dir)

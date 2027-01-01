@@ -76,7 +76,7 @@ proc descriptors(): Registry =
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
     [])
   register(Action.projectBrief,"Project map or changes since last checkpoint.",
-    {"root_path":root,"changes_only":{"type":"boolean"},"max_tokens":num(32,50000,"o200k_base text tokens"),
+    {"root_path":root,"resume":{"type":"boolean"},"changes_only":{"type":"boolean"},"max_tokens":num(32,50000,"o200k_base text tokens"),
     "focus_files":{"description":"Prioritize these paths",
       "maxItems":100,"type":"array","items":file}},[])
   register(Action.listPaths,"Project file tree.",
@@ -85,8 +85,8 @@ proc descriptors(): Registry =
   register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
-  register(Action.taskContext,"Rank code for a task.",
-    {"semantic":{"type":"boolean"},"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
+  register(Action.taskContext,"Rank code. inspect adds focused bodies and uses.",
+    {"inspect":{"type":"boolean"},"semantic":{"type":"boolean"},"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
   register(Action.symbolContext,"Definitions and uses. Body if unique.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit,"include_body":{"type":"boolean"}},["symbol_name"])
 
@@ -167,6 +167,9 @@ proc prepare*(name: string, args: JsonNode): Operation =
 
   if args{"remaining"}.getBool and args{"force_full"}.getBool:
     fail("Choose remaining or force_full")
+  if action==Action.projectBrief and args{"resume"}.getBool and
+      (args{"changes_only"}.getBool or "root_path" in args or "focus_files" in args):
+    fail("Resume applies to the whole project")
   if action==Action.projectBrief and args{"changes_only"}.getBool and
       (args{"root_path"}.getStr(".")!="." or "focus_files" in args):
     fail("Changes apply to the whole project")

@@ -367,14 +367,33 @@ proc activityPage(a:var App,c:Canvas,w:int) =
   let x=mainX
   c.box(x,112,w,243,panel,16,edge)
   let history=a.period in 1..3
-  c.label(if a.period==4:tr("By tool","Theo công cụ") elif history: tr("MCP reply tokens","Token MCP trả về") else: tr("Savings","Mức tiết kiệm"),x+22,126,w-392,32,17,ink,true)
-  for i,name in [tr("Savings","Tiết kiệm"),tr("24 h","24 giờ"),tr("7 d","7 ngày"),tr("30 d","30 ngày"),tr("Tools","Công cụ")]:
+  c.label(if a.period==5:tr("Codex tokens","Token Codex") elif a.period==4:tr("By tool","Theo công cụ") elif history: tr("MCP reply tokens","Token MCP trả về") else: tr("Savings","Mức tiết kiệm"),x+22,126,w-505,32,17,ink,true)
+  for i,name in [tr("Savings","Tiết kiệm"),tr("24 h","24 giờ"),tr("7 d","7 ngày"),tr("30 d","30 ngày"),tr("Tools","Công cụ"),"Codex"]:
     let id=Action(ord(breakdownTab)+i)
-    let xx=x+w-408+i*78
+    let xx=x+w-486+i*78
     a.zone(c,id,xx,126,74,32)
     c.box(xx,126,74,32,a.toned(id,if i==a.period:teal else:bg),8)
     c.label(name,xx,126,74,32,13,if i==a.period:accent else:sub,true,center)
-  if a.period==4:
+  if a.period==5:
+    let u=a.codex
+    if a.engine.controls.privateMode or a.engine.controls.paused:
+      c.label(tr("Local metrics are disabled.","Đã tắt số liệu cục bộ."),x+20,218,w-40,32,15,sub,false,center)
+    elif not u.found:
+      c.label(tr("No matching local Codex totals found.","Không tìm thấy số liệu phiên Codex phù hợp."),x+20,205,w-40,32,15,sub,false,center)
+      c.label(tr("Select Codex again to refresh.","Chọn lại Codex để cập nhật."),x+20,237,w-40,27,13,soft,false,center)
+    else:
+      let scope=if u.otherFolder:tr("Current chat · started in another folder","Phiên hiện tại · mở từ thư mục khác")
+                elif u.active:tr("Current Codex chat","Phiên Codex hiện tại")
+                else:tr("Latest project chat found in the last 7 days","Phiên dự án gần nhất tìm thấy trong 7 ngày")
+      c.label(scope,x+23,166,w-46,26,14,sub,true)
+      let col=(w-46) div 3
+      for i,label in [tr("Uncached input","Đầu vào mới"),tr("Cached input","Đầu vào có cache"),tr("Output","Đầu ra")]:
+        let dx=x+23+col*i
+        c.label(label,dx,208,col-6,26,14,sub)
+        c.label(number([u.uncached,u.cached,u.output][i]),dx,234,col-6,39,23,[accent,blue,lilac][i],true)
+      c.label(tr("Output includes reasoning tokens","Đầu ra đã gồm token suy luận") & " · " & number(u.reasoning),x+23,282,w-46,24,13,sub)
+      c.label(tr("Local token counts only. Select Codex again to refresh.","Số token cục bộ. Chọn lại Codex để cập nhật."),x+23,308,w-46,26,13,soft)
+  elif a.period==4:
     let stats=a.visibleStats()
     let order=stats.rankedTools()
     let pages=max(1,(order.len+3) div 4)
@@ -489,6 +508,8 @@ proc connectPage(a:var App,c:Canvas,w:int) =
   var status=a.stateLabel(i)
   if stale:
     status.add " → v" & Version
+  if a.online[i] and not stale and a.data.apps[i].mcpCalls==0 and not a.engine.controls.privateMode:
+    status.add tr(" · No calls recorded"," · Chưa ghi nhận lượt gọi")
   if known and (stale or not a.online[i]):
     status.add tr(" · Last v"," · Lần cuối v") & last
   c.label(status,x+205,323,w-229,36,14,(if stale:amber elif a.online[i]:accent else:sub),true,right)
@@ -512,7 +533,7 @@ proc connectPage(a:var App,c:Canvas,w:int) =
   if sel in {codex,cursor,claudeCode}:
     let runs=a.data.apps[ord(sel)].filteredRuns
     let hint=if not a.hooked[ord(sel)]:tr("Enable for this project only","Chỉ bật cho dự án này")
-             elif runs==0:tr("Configured · review the hook in your AI app","Đã cấu hình · xem lại hook trong ứng dụng AI")
+             elif runs==0:tr("No runs recorded · review the hook in your AI app","Chưa ghi nhận lệnh · kiểm tra hook trong app AI")
              else:number(runs) & tr(" commands filtered for this project"," lệnh đã lọc trong dự án")
     a.row(c,hookSwitch,x,592,w,tr("Filter builds, tests and Git","Lọc log build, test và Git"),hint,a.hooked[ord(sel)])
   else:

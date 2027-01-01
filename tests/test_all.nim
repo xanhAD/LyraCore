@@ -1,8 +1,8 @@
-import std/[os, strutils, unittest, osproc, streams, tempfiles, sequtils, httpclient]
+import std/[os, strutils, unittest, osproc, streams, tempfiles, sequtils, httpclient, times]
 import std/net
 import lyra/engine/[workspace, state, views, sessions, tokenizer]
 import lyra/analysis/[symbols, reader, repository]
-import lyra/app/[terminal, integration, dashboard, clients, hooks]
+import lyra/app/[terminal, integration, dashboard, clients, hooks, usage]
 import lyra/mcp/[tools, protocol]
 from std/unicode import validateUtf8
 when defined(windows):
@@ -1082,6 +1082,111 @@ suite "Local ranking, navigation and per-tool accounting":
     check "repeated 3 times" in summarizeLog(raw)
     let log="=== RUN   Demo\n--- PASS: Demo (0.23s)\n".repeat(40) & "Error: unexpected output at step 85\n"
     check "40 passed" in summarizeLog(log) and "step 85" in summarizeLog(log)
+
+suite "Focused tasks, saved progress, and Codex accounting":
+  test "one request returns both implementations and real uses":
+    let dir=temp / "single-call"
+    createDir(dir)
+    writeFile(dir / "lib.nim","proc calculateFee*(x:int):int =\n  result=x+13\nproc roundFee*(x:int):int =\n  result=x div 2\n")
+    writeFile(dir / "client.nim","discard calculateFee(8)\ndiscard roundFee(7)\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let q= %*{"query":"calculateFee roundFee","inspect":true}
+    let result=e.invoke("task_context",q).text
+    check "result=x+13" in result and "result=x div 2" in result
+    check "client.nim:" in result and "Uses of " in result
+    check "CACHED" in e.invoke("task_context",q).text
+    check not fileExists(e.project / "index" / "focus.json")
+    expect ValueError: validate("task_context",%*{"query":"calculateFee","inspect":1})
+
+  test "long declaration keeps the matched window and never caches skipped lines":
+    let dir=temp / "context-window"
+    createDir(dir)
+    writeFile(dir / "jobs.nim","proc fetchInvoices() =\n" & "  discard unrelatedThing()\n".repeat(80) &
+      "  discard latePayment()\n" & "  discard somethingElse()\n".repeat(120))
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let body=e.invoke("task_context",%*{"query":"fetchInvoices latePayment","inspect":true,"max_tokens":180}).text
+    check "latePayment()" in body and "excerpt L" in body and tokenCount(body)<=180
+    check "unrelatedThing" in e.readSmart("jobs.nim",8,8)
+
+  test "remaining never burns the same budget on a clipped first hit":
+    let dir=temp / "long-hit"
+    createDir(dir)
+    writeFile(dir / "long.nim","discard uniqueLine(" & "field123, ".repeat(25) & "0)\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let q= %*{"query":"uniqueLine","remaining":true,"max_tokens":40}
+    for i in 0..2:
+      let body=e.invoke("search_text",q).text
+      check "max_tokens=" in body and "field123" notin body and tokenCount(body)<=40
+    q["max_tokens"]= %400
+    check "field123" in e.invoke("search_text",q).text
+    check "No unseen" in e.invoke("search_text",q).text
+
+  test "resume is local, validates changes and excludes queries and source bodies":
+    let dir=temp / "progress"
+    createDir(dir)
+    let p=dir / "compute.nim"
+    writeFile(p,"proc getBilling() = discard hiddenPayload()\n")
+    proc session():Engine = newEngine(newWorkspace(dir,false,true,cache))
+    let e=session()
+    discard e.invoke("task_context",%*{"query":"getBilling secretPrompt","inspect":true})
+    let record=readFile(e.project / "index" / "focus.json")
+    check "secretPrompt" notin record and "hiddenPayload" notin record
+    let q= %*{"resume":true}
+    check "compute.nim:1" in session().invoke("project_brief",q).text
+    writeFile(p,"proc getBilling() = discard newerPayload()\n")
+    check "[changed" in session().invoke("project_brief",q).text
+    expect ValueError: validate("project_brief",%*{"resume":true,"changes_only":true})
+    discard e.prune("index",0)
+    check "No saved" in session().invoke("project_brief",q).text
+    e.controls.privateMode=true
+    discard e.invoke("task_context",%*{"query":"getBilling","inspect":true})
+    check not fileExists(e.project / "index" / "focus.json")
+    expect ValueError: discard e.invoke("project_brief",q)
+
+  test "check reports completed steps, preserves failures and stops before the next command":
+    let dir=temp / "ordered-checks"
+    createDir(dir)
+    let e=newEngine(newWorkspace(dir,true,true,cache))
+    expect ValueError: discard engine().runChecks(@["echo test"])
+    expect ValueError: discard e.runChecks(@["echo bad > bad.txt"," "])
+    check not fileExists(dir / "bad.txt")
+    let success=e.runChecks(@["echo [OK] compact","echo [OK] second"])
+    check success.code==0 and "[2/2]" in success.output and "1 [OK]" in success.output
+    let failCmd=when defined(windows): "echo Error: broken & exit /b 7" else: "echo Error: broken && exit 7"
+    let failed=e.runChecks(@["echo start",failCmd,"echo unwanted > bad.txt"])
+    check failed.code==7 and "broken" in failed.output and not fileExists(dir / "bad.txt")
+    check "broken" notin readFile(e.project / "index" / "checks.json")
+    check "2/3" in e.invoke("project_brief",%*{"resume":true}).text
+
+  test "Codex records separate cached input and never double count reasoning":
+    let values= %*{"input_tokens":1500,"cached_input_tokens":1400,"output_tokens":77,"reasoning_output_tokens":33}
+    let event= %*{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":values}}}
+    let u=parseTotals($event)
+    check u.found and u.uncached==100 and u.cached==1400 and u.output==77 and u.reasoning==33
+    event["payload"]["info"]["total_token_usage"]["cached_input_tokens"]= %9000
+    check not parseTotals($event).found
+    check not parseTotals("{incomplete").found
+
+  test "Codex lookup scopes projects and uses the last valid snapshot exactly once":
+    let dir=temp / "local-codex"
+    let today=now()
+    let day=dir / "sessions" / today.format("yyyy") / today.format("MM") / today.format("dd")
+    createDir(day)
+    let tid="00000000-0000-0000-0000-123456789abc"
+    let path=day / ("rollout-test-" & tid & ".jsonl")
+    let meta= %*{"type":"session_meta","payload":{"id":tid,"cwd":root}}
+    let event= %*{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":
+      {"input_tokens":120,"cached_input_tokens":70,"output_tokens":80,"reasoning_output_tokens":10}}}}
+    writeFile(path,$meta & "\n" & ($event & "\n").repeat(2) & "{\"partial\"")
+    let e=engine()
+    check e.codexUsage(dir,"").uncached==50
+    let other=newEngine(newWorkspace(temp,false,false,cache))
+    check not other.codexUsage(dir,"").found
+    let chat=other.codexUsage(dir,tid)
+    check chat.found and chat.active and chat.otherFolder and chat.cached==70
+    check not e.codexUsage(dir,"../bad").found
+    e.controls.privateMode=true
+    check not e.codexUsage(dir,tid).found
 
 suite "Local dashboard":
   test "relaunch reclaims the same port for a different project with an open client":

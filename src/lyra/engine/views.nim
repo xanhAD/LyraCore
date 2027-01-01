@@ -69,6 +69,8 @@ proc seenResult*(store: var ViewStore, request, response: string): bool =
 
 proc fileVersion*(text: string): SecureHash = secureHash(text)
 
+proc fingerprint*(stamp:SecureHash):string = $stamp
+
 proc recordRange*(store: var ViewStore, path: string, version: SecureHash, first,last: int): seq[Span] =
   ## Track only delivered, contiguous source ranges, scoped to this file version.
   ## Return the parts of the current request already present in the session.

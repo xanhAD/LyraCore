@@ -5,7 +5,7 @@ import std/[os, strutils, math, osproc]
 import lyra/desktop/[native,paint,model,layout]
 import lyra/engine/[workspace,state]
 when defined(lyraPreview): import lyra/engine/sessions
-import lyra/app/[clients,updates,hooks]
+import lyra/app/[clients,updates,hooks,usage]
 
 var app:App
 var taskbarCreated:U
@@ -114,9 +114,10 @@ proc command(id:Action) =
   of moreTools:
     let count=app.visibleStats().rankedTools.len
     app.toolPage=(app.toolPage+1) mod max(1,(count+3) div 4)
-  of breakdownTab..toolPeriod:
+  of breakdownTab..codexPeriod:
     app.toolPage=0
     app.period=ord(id)-ord(breakdownTab)
+    app.codex=if app.period==5 and app.active:app.engine.codexUsage() else:CodexUsage()
     app.animAt=GetTickCount64()
     app.oldNav=ord(app.view)
   of lightSwitch:
@@ -428,6 +429,9 @@ proc run() =
         app.servers[0]=currentServer
         for i in 0..23: app.data.hours[i]=int64((i*739+153) mod 1618)
       if "--tools" in args: app.period=4
+      if "--codex" in args and app.active:
+        app.period=5
+        app.codex=app.engine.codexUsage()
       discard app.checkFolders()
       for v in View:
         app.view=v

@@ -57,6 +57,17 @@ proc replay(binary,root:string,scenario="suite"):int64 =
     if "batch_context" in $catalog:
       requests= @[("batch_context",%*{"calls":[{"name":"task_context","arguments":task},
           {"name":"search_text","arguments":task},{"name":"symbol_context","arguments":symbol}]},"[3]")]
+  of "inspect":
+    let source=readFile(root / "src" / "lyra" / "mcp" / "tools.nim")
+    if "proc budgetFor(" in source and "proc batch(" in source:
+      let q= %*{"query":"budgetFor batch"}
+      if "\"inspect\"" in $catalog:
+        q["inspect"]= %true
+        requests= @[("task_context",q,"Uses of ")]
+      else:
+        requests= @[("task_context",q,"tools.nim"),
+          ("symbol_context",%*{"symbol_name":"batch","include_body":true},"tools.nim"),
+          ("symbol_context",%*{"symbol_name":"budgetFor","include_body":true},"tools.nim")]
   of "separate":
     requests= @[("task_context",task,"readSmart"),("search_text",task,"readSmart"),
       ("symbol_context",symbol,"reader.nim:")]
@@ -69,13 +80,21 @@ proc replay(binary,root:string,scenario="suite"):int64 =
     requests= @[("task_context",task,"readSmart"),("search_text",task,"readSmart"),
       ("project_brief",%*{},"src/lyra"),("symbol_context",%*{"symbol_name":"readSmart"},"readSmart"),
       ("list_paths",%*{},"src")]
+  var seen=""
   for (name,args,marker) in requests:
     let reply=rpc("tools/call",%*{"name":name,"arguments":args})
     let body=reply["content"][0]["text"].getStr
     if reply["isError"].getBool or marker notin body: fail("Missing expected result for " & name)
+    if scenario=="inspect": seen.add body & "\n"
     let n=tokenCount(body)
     result+=n
     if scenario=="suite": echo "  ",name,"  ",n
+  if scenario=="inspect" and requests.len>0:
+    let source=readFile(root / "src" / "lyra" / "mcp" / "tools.nim").replace("\r\n","\n")
+    for name in ["batch","budgetFor"]:
+      let first=source.find("proc " & name & "(")
+      let last=source.find("\nproc ",first)
+      if last<0 or source[first..<last].strip notin seen: fail("Incomplete body for " & name)
   server.inputStream.close()
   if server.waitForExit(5000)!=0: fail("Server did not exit cleanly")
   if scenario=="suite": echo "  Total response text: ",result
@@ -84,7 +103,7 @@ if paramCount()==3:
   let before=replay(paramStr(1),paramStr(3))
   let after=replay(paramStr(2),paramStr(3))
   echo "Response text reduction: ",(100.0-100.0*after.float/before.float).formatFloat(ffDecimal,1),"%"
-  for scenario in ["separate","batch","recover"]:
+  for scenario in ["separate","batch","recover","inspect"]:
     let x=replay(paramStr(1),paramStr(3),scenario)
     let y=replay(paramStr(2),paramStr(3),scenario)
     if x>0 and y>0: echo scenario,": ",x," -> ",y

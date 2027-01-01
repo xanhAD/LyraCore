@@ -401,10 +401,88 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
       else: hi=mid
     result=fit
 
+type Match=tuple[score:int,label,body:string,part:Fragment,ident:string,ending:int]
+
+proc inspectRanked(e:Engine,best:seq[Match],terms:seq[string],root:string,
+                   budget:int,parts:ptr seq[Fragment]):string =
+  ## Return the declaration when it fits. For large definitions use the
+  ## signature and a window around the most relevant matching line.
+  let cap=if budget<=0:MaxReply else:budget
+  let main=best[0]
+  var shown:seq[Fragment]
+  for hit in best:
+    if hit.score*2<main.score or shown.len>=4: break
+    var h=hit.part
+    let name=h.path.relativePath(e.w.root).slash
+    let path=e.w.resolve(name)
+    let text=readText(path,MaxSource)
+    if fileVersion(text).fingerprint!=h.stamp.fingerprint: fail("File changed during lookup. Retry.")
+    let lines=text.splitLines
+    let last=min(lines.len,hit.ending)
+    if h.first notin 1..last: continue
+    var a=h.first
+    var b=last
+    let remaining=max(32,cap-tokenCount(result).int)
+    let room=if budget<=0:remaining else:max(32,remaining-min(128,cap div 4))
+    var body=if last-a<150 or budget<=0:lines[a-1..last-1].join("\n") else:""
+    var head=name & ":" & $a & "-" & $last & "\n"
+    if budget>0 and (body.len==0 or not fits(head & body,room)):
+      var pivot=a
+      var high=0
+      for row in a+1..last:
+        let lower=lines[row-1].toLowerAscii
+        var value=0
+        for term in terms:
+          if term.len>=3 and term!=hit.ident.toLowerAscii and term in lower: inc value
+        if value>high:
+          high=value
+          pivot=row
+      a=max(a,pivot-3)
+      b=min(last,a+11)
+      if a>h.first: head.add capped(lines[h.first-1].strip,100) & "\n"
+      head.add "[excerpt L" & $a & "]\n"
+      body=lines[a-1..b-1].join("\n")
+      while b>pivot and not fits(head & body,room):
+        dec b
+        body=lines[a-1..b-1].join("\n")
+    if result.len>0 and not fits(result & head & body,cap): break
+    h.first=a
+    h.last=b
+    result.add head
+    h.start=result.len
+    result.add body
+    h.stop=result.len
+    result.add "\n"
+    shown.add h
+    if parts!=nil: parts[].add h
+    if tokenCount(result)>=cap-32: return
+  var report:Report
+  var uses=0
+  for (path,name,ext,text) in scan(e,root,report,true):
+    let idx=e.indexSource(path,text)
+    let rows=idx.referenceLines(text,ext,main.ident)
+    if rows.len==0: continue
+    let lines=text.splitLines
+    let stamp=fileVersion(text)
+    for row in rows:
+      if row notin 1..lines.len or shown.anyIt(it.path==path and row in it.first..it.last): continue
+      if idx.items.anyIt(it.first==row and sameName(it.name,main.ident,ext)): continue
+      let lead=(if uses==0:"Uses of " & main.ident & " (sample)\n" else:"") & name & ":" & $row & "  "
+      let body=capped(lines[row-1].strip,180)
+      if not fits(result & lead & body & "\n",cap): return
+      result.add lead
+      let offset=result.len
+      result.add body
+      if parts!=nil:
+        parts[].add Fragment(path:path,stamp:stamp,first:row,last:row,start:offset,stop:result.len,excerpt:true)
+      result.add "\n"
+      inc uses
+      if uses>=3: return
+  result.add report.summary
+
 proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=nil,
-                  semantic=false, adaptive=false):string =
+                  semantic=false, adaptive=false, inspect=false, budget=880):string =
   ## Local lexical ranking. Never execute the task or send a prompt elsewhere.
-  type Match=tuple[score:int,label:string,body:string,part:Fragment]
   var terms:seq[string]
   for token in identifiers(query.toLowerAscii):
     if token.len in 2..96 and token notin terms and token notin
@@ -422,7 +500,7 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
       primary.add flat[0..^8]
   var best:seq[Match]
   var corpus:Corpus
-  type Target=tuple[path,name,key:string,first,last:int]
+  type Target=tuple[path,name,key:string,first,last:int,ident:string]
   var candidates:seq[Target]
   var report:Report
   proc order(a,b:Match):int =
@@ -440,7 +518,7 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
           lines=text.splitLines
           stamp=fileVersion(text)
         corpus.learn(path,entry.key,sym,lines)
-        candidates.add (path,name,entry.key,sym.first,sym.last)
+        candidates.add (path,name,entry.key,sym.first,sym.last,sym.name)
       let ident=sym.name.toLowerAscii
       let signature=sym.signature.toLowerAscii
       let flat=ident.replace("_","")
@@ -449,7 +527,7 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
       for idx,term in terms:
         let key=keys[idx]
         if ident==term or (key.len>1 and flat==key):
-          score+= (if '_' in term: 52 else: 29)
+          score += (if '_' in term: 52 else: 29)
           inc matched
         elif term in ident or (key.len>=4 and key in flat):
           score+=12
@@ -473,7 +551,7 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
       let part=Fragment(path:path,stamp:stamp,first:sym.first,last:last,
         stop:(if raw.len==content.len:raw.len else:0))
       best.add (score,name & ":" & $sym.first & "-" & $sym.last,content &
-        (if last<sym.last: "\n[…]" else: ""),part)
+        (if last<sym.last: "\n[…]" else: ""),part,sym.name,sym.last)
       best.sort(order)
       if best.len>limit: best.setLen(limit)
   if semantic:
@@ -507,10 +585,14 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
           let content=capped(raw,570)
           let part=Fragment(path:path,stamp:fileVersion(text),first:t.first,last:last,
             stop:(if raw.len==content.len:raw.len else:0))
-          best.add (-neg,label,content & (if last<t.last:"\n[…]" else:""),part)
+          best.add (-neg,label,content & (if last<t.last:"\n[…]" else:""),part,t.ident,t.last)
         except CatchableError: continue
       best.sort(order)
       if best.len>limit: best.setLen(limit)
+  if inspect:
+    if best.len==0:
+      return e.search(query,root,min(6,limit),false,false,parts)
+    return e.inspectRanked(best,terms,root,budget,parts) & report.summary
   for item in best:
     # Avoid unrelated snippets after an unambiguous implementation hit.
     if adaptive and best[0].score>=(if semantic:52 else:29) and item.score*5<best[0].score*3: break

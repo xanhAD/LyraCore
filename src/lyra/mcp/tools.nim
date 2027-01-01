@@ -1,6 +1,6 @@
 ## The CLI and MCP transports dispatch the same validated operation.
 import std/[sequtils,strutils]
-import ../engine/[workspace, state, views, budget, tokenizer]
+import ../engine/[workspace, state, views, budget, tokenizer, progress]
 import ../analysis/[symbols, reader, repository]
 import ../app/terminal
 import catalog
@@ -22,6 +22,7 @@ proc budgetFor(op:Operation):int =
   if op.args{"remaining"}.getBool: return 800
   if op.action==Action.symbolContext and op.args{"include_body"}.getBool: return 980
   if op.action==Action.taskContext:
+    if op.args{"inspect"}.getBool: return 880
     let words=op.args{"query"}.getStr.splitWhitespace.len
     if words>=5: return 620
     if words==1 and "max_results" notin op.args: return 360
@@ -113,7 +114,14 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
     const cached="[CACHED] unchanged, force_full to restore"
     let cut=if raw!=preview: max(0,raw.rfind("\n[Preview.")) else: raw.len
     var saved=false
-    if limit>0 and not op.args{"remaining"}.getBool and repeated and raw.len>cached.len and tokenCount(raw)>tokenCount(cached):
+    if op.action==Action.taskContext and op.args{"inspect"}.getBool:
+      e.saveFocus(parts,cut)
+    if limit>0 and op.args{"remaining"}.getBool and parts.len>0 and parts[0].stop>cut:
+      # A truncated first line cannot move the cursor. Return a usable budget,
+      # not the same partial source forever. Never mark that line as delivered.
+      let needed=max(limit+1,tokenCount(preview[0..<parts[0].stop]).int+24)
+      result=fitText("[Unseen line too long. Retry remaining with max_tokens=" & $needed & "]",limit)
+    elif limit>0 and not op.args{"remaining"}.getBool and repeated and raw.len>cached.len and tokenCount(raw)>tokenCount(cached):
       result=cached
       saved=true
     elif limit>0:
@@ -217,17 +225,19 @@ proc execute*(e: Engine, op: Operation): Outcome =
   of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool,addr parts,a{"remaining"}.getBool)
   of Action.taskContext:
     result.text=e.taskContext(query,root,a{"max_results"}.getInt(4),addr parts,a{"semantic"}.getBool(e.controls.semantic),
-      cap>0 and "max_results" notin a)
+      cap>0 and "max_results" notin a,a{"inspect"}.getBool,cap)
   of Action.symbolContext:
     result.text = e.traceContext(sym,root,limit,a{"include_body"}.getBool,force,addr parts)
   of Action.listPaths:
     result.text = e.directoryTree(root,a{"max_depth"}.getInt(4),e.w.compact and not force)
   of Action.projectBrief:
-    if a{"changes_only"}.getBool:
+    if a{"resume"}.getBool:
+      result.text=e.resumeProject()
+    elif a{"changes_only"}.getBool:
       result.text=e.projectChanges(if force:0 else:a{"max_tokens"}.getInt(e.w.budget))
       e.measure(result.text.len,result.text,extraction,result.text)
       return
-    result.text = e.repoMap(root,a{"max_tokens"}.getInt(if force:e.w.budget else:min(650,e.w.budget)),
+    if not a{"resume"}.getBool: result.text = e.repoMap(root,a{"max_tokens"}.getInt(if force:e.w.budget else:min(650,e.w.budget)),
       a{"focus_files"}.getElems.mapIt(it.getStr), compact=e.w.compact and not force, brief=("max_tokens" notin a))
   of Action.condenseLog:
     let raw = if file.len>0: readText(e.w.resolve(file), 2*1024*1024)

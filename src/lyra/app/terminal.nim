@@ -1,5 +1,5 @@
 import std/[os, osproc, streams, strutils, times, monotimes, unicode]
-import ../engine/[workspace, state, budget]
+import ../engine/[workspace, state, budget, progress]
 when not defined(windows):
   import std/posix
 
@@ -212,7 +212,7 @@ proc stopTree(p: Process) =
   if p.running: p.kill()
 
 proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
-               background = false): tuple[output:string, code:int] =
+               background = false, checkStep=""): tuple[output:string, code:int] =
   if not e.w.allowRun: fail("Shell disabled. Start the trusted server with --allow-run")
   if command.len == 0 or '\0' in command: fail("Invalid command")
   let dir = e.w.resolve(cwd,true)
@@ -256,6 +256,42 @@ proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
   if total > 2*cap: log.add "\n[capture limit reached]\n"
   log.add tail[max(0,tail.len-cap)..^1]
   let lead=(if result.code==124:"[timeout] " else:"") & "[exit " & $result.code & "]\n"
+  if checkStep.len>0:
+    let header="[" & checkStep & "] "
+    if result.code!=0:
+      result.output=e.filterOutput(log,failed=true,focus=true,maxTokens=LogBudget,lead=header & lead)
+    else:
+      var tests=0
+      var notes:seq[string]
+      for line in log.splitLines:
+        let item=strutils.strip(cleanText(line))
+        let lower=item.toLowerAscii
+        if lower.startsWith("[ok] "): inc tests
+        if (lower.startsWith("[failed]") or "warning:" in lower or "error:" in lower or
+            " tests passed" in lower or " tests failed" in lower or " passed," in lower) and notes.len<5:
+          notes.add capped(item,200)
+      result.output=header & "exit 0"
+      if tests>0: result.output.add " · " & $tests & " [OK]" & (if total>2*cap:" (partial)" else:"")
+      if notes.len>0: result.output.add "\n" & notes.join("\n")
+      e.measure(log.len,result.output,logs,log)
+    return
   if command.startsWith("git ") or command.startsWith("\"git\" "):
     result.output=e.filterOutput(log,mode="git",failed=result.code!=0,maxTokens=0,lead=lead)
   else: result.output=e.commandOutput(log,result.code,lead)
+
+proc runChecks*(e:Engine,commands:seq[string]):tuple[output:string,code:int] =
+  # CLI only. Each shell gets exactly one explicitly provided command.
+  if not e.w.allowRun: fail("Shell disabled")
+  if commands.len notin 1..8: fail("Expected 1–8 quoted commands")
+  for command in commands:
+    if command.len>32768 or strutils.strip(command).len==0 or '\0' in command: fail("Invalid check command")
+  var done=0
+  for i,command in commands:
+    let step=e.runSmart(command,timeout=600,checkStep= $(i+1) & "/" & $commands.len)
+    inc done
+    if i>0: result.output.add '\n'
+    result.output.add step.output
+    result.code=step.code
+    if step.code!=0: break
+  e.saveChecks(done,commands.len,result.code)
+  e.saveStats()

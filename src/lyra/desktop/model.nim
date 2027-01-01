@@ -1,7 +1,7 @@
 import ../app/language
 import std/[os, strutils, times, jsonutils]
 import ../engine/[workspace,state,sessions,tokenizer]
-import ../app/[integration,clients,hooks]
+import ../app/[integration,clients,hooks,usage]
 import ../app/terminal
 import native
 
@@ -13,7 +13,7 @@ type
     clearStats,clearCache,copyConfig,copyCommand,integrate,unlink,hideWindow,
     client0,client1,client2,client3,client4,client5,connectNow,openActivity,dataOptions,englishUI,vietnameseUI,
     scopeAll,scopeNow,openFilter,pasteInside,pasteLog,copyLog,discardLog,focusLogSwitch,
-    lightSwitch,autoSwitch,hookSwitch,breakdownTab,dayPeriod,weekPeriod,monthPeriod,toolPeriod,semanticSwitch,moreTools,
+    lightSwitch,autoSwitch,hookSwitch,breakdownTab,dayPeriod,weekPeriod,monthPeriod,toolPeriod,codexPeriod,semanticSwitch,moreTools,
     project0,project1,project2,project3,project4,project5,remove0,remove1,remove2,remove3,remove4,remove5,
     row0,row1,row2,row3,row4,row5
   Zone* = object
@@ -48,6 +48,7 @@ type
     prefs*:Prefs
     stats*,baseline*:Counts
     data*:ReportData
+    codex*:CodexUsage
     appBase*:array[6,Counts]
     online*,configured*,hooked*:array[6,bool]
     servers*:array[6,ServerStatus]
@@ -193,6 +194,7 @@ proc inspect*(a:var App,force=false):bool =
   let before=a.engine.controls
   let next=a.engine.readControls()
   a.engine.controls=next
+  if next.privateMode or next.paused: a.codex=CodexUsage()
   let report=a.engine.reportData()
   let c=report.total
   result=result or report!=a.data or before!=next
@@ -214,6 +216,8 @@ proc selectProject*(a:var App,path:string,remember=true) =
   if not localFolder(w.root): fail(tr("The project must be on a local drive.","Dự án cần nằm trên ổ đĩa cục bộ."))
   let e=newEngine(w)
   a.engine=e
+  a.period=0
+  a.codex=CodexUsage()
   a.toolPage=0
   a.log=LogBuffer()
   a.sinceOpen=false
@@ -307,6 +311,9 @@ proc hit*(a:App,x,y:int):Action =
 
 proc jump*(a:var App,v:View) =
   if a.view==filterView and v!=filterView: a.log=LogBuffer()
+  if v!=activity and a.period==5:
+    a.period=0
+    a.codex=CodexUsage()
   a.oldNav=ord(a.view)
   a.view=v
   if v==connections: a.checkClients()

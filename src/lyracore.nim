@@ -3,6 +3,8 @@ import lyra/engine/[workspace, state]
 import lyra/mcp/[tools, protocol]
 import lyra/app/[integration, terminal, dashboard, clients, hooks]
 import lyra/engine/tokenizer
+import lyra/app/usage
+when defined(windows): import lyra/engine/sessions
 when defined(windows): import lyra/app/updates
 
 const Help = "LyraCore " & Version & """  •  local code navigation for MCP
@@ -19,6 +21,9 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   context NAME | search TEXT  Inspect a symbol or find literal text
   update --check              Check GitHub for a newer stable Windows build
   count                       Count o200k_base text tokens from stdin
+  inspect "task keywords"     Find relevant implementations and use sites
+  resume                      Last inspected locations and check result
+  check "build" "test"        Run 1–8 explicit commands, stop at first failure
   focus "task keywords"       Rank relevant project code
   hooks on|off|status --client ID  Project build filter (codex, cursor, claude-code)
   filter [mode]               Filter log data from stdin
@@ -28,6 +33,8 @@ Usage: lyracore [command] [--root PATH] [--persist] [--allow-run]
   ui [port]                   Same dashboard with a free port by default
   changes                     Show project changes since the last complete checkpoint
   semantic [on|off]           Rank task matches using local project vocabulary
+  stats --codex               Read local Codex chat totals on demand
+  doctor [--client ID]        Diagnose live MCP and build filtering
   stats --tools               Rank MCP tools by reply tokens
   memory [on|off]             Reuse the project symbol index between local sessions
   cache-prune [limit] [days]  Prune the optional persistent index
@@ -71,7 +78,7 @@ proc main() =
     of "--version","version","-v":
       echo "lyracore ",Version
       return
-    of "run":
+    of "run","check":
       if inputs.len == 0:
         inputs.add args[i..^1]
         break
@@ -110,7 +117,7 @@ proc main() =
   if cmd=="count":
     echo tokenCount(stdin.readAll())
     return
-  if clientId.len > 0 and cmd notin ["setup","client-config","hooks","run"]: fail("Use --client with setup, hooks or client-config")
+  if clientId.len > 0 and cmd notin ["setup","client-config","hooks","run","doctor"]: fail("Use --client with setup, hooks or client-config")
   let client = case clientId
     of "": (if cmd == "setup": codex else: generic)
     of "cursor": cursor
@@ -127,7 +134,7 @@ proc main() =
       fail("Usage: lyracore setup [PROJECT]")
     if inputs.len == 2: root = inputs[1]
     if root.len == 0: fail("Missing project directory")
-  let w = newWorkspace(root,allowRun or cmd == "run",persist)
+  let w = newWorkspace(root,allowRun or cmd in ["run","check"],persist)
   let e = newEngine(w)
   proc arg(n:int): string =
     if n >= inputs.len: fail("Missing argument. See lyracore --help")
@@ -156,6 +163,12 @@ proc main() =
   of "refs": call("trace_name",%*{"symbol_name":arg(1)})
   of "context": call("symbol_context",%*{"symbol_name":arg(1)})
   of "search": call("search_text",%*{"query":arg(1)})
+  of "inspect": call("task_context",%*{"query":arg(1),"inspect":true})
+  of "resume": call("project_brief",%*{"resume":true})
+  of "check":
+    let checks=e.runChecks(inputs[1..^1])
+    echo checks.output
+    quit(checks.code)
   of "focus": call("task_context",%*{"query":arg(1)})
   of "hooks":
     if inputs.len!=2 or arg(1) notin ["on","off","status"]: fail("Use hooks on|off|status --client ID")
@@ -179,9 +192,33 @@ proc main() =
     e.saveStats()
     echo run.output
     quit(run.code)
+  of "doctor":
+    let selected=if client==generic:codex else:client
+    let report=e.reportData()
+    let counters=report.apps[ord(selected)]
+    echo "LyraCore ",Version," · ",ClientNames[ord(selected)]
+    if e.controls.paused: echo "Paused. Resume in Desktop."
+    if e.controls.privateMode: echo "Local metrics disabled."
+    if not w.compact: echo "Compact output off. Use lyracore output on to enable."
+    when defined(windows):
+      case serverStatus(e.project,ord(selected),Version)
+      of stopped: echo "MCP offline for this folder. Check the client registration and reopen the project."
+      of currentServer:
+        echo "MCP connected v",Version
+        if counters.mcpCalls==0 and not e.controls.privateMode: echo "No tool calls recorded for this client."
+      of mixedServers: echo "Mixed MCP versions. Restart the AI client."
+      of otherServer: echo "MCP version mismatch. Restart the AI client."
+    else: echo "Live connection detection requires Windows."
+    if counters.mcpCalls>0: echo "Recorded calls ",counters.mcpCalls," · errors ",counters.mcpErrors
+    if selected in FilterClients:
+      if not selected.containsHook(w.root,getAppFilename()): echo "Optional build hook off or points to another executable."
+      elif e.controls.privateMode: echo "Build hook configured. Metrics disabled."
+      elif counters.filteredRuns==0: echo "Build hook configured, no filtered runs recorded. Check approval in the AI client."
+      else: echo "Filtered runs ",counters.filteredRuns
   of "status": echo pretty(w.config)
   of "stats":
-    if inputs.len==2 and arg(1)=="--tools": echo e.totals().toolStats()
+    if inputs.len==2 and arg(1)=="--codex": echo e.usageSummary()
+    elif inputs.len==2 and arg(1)=="--tools": echo e.totals().toolStats()
     else: echo e.totals().stats
   of "changes": call("project_brief",%*{"changes_only":true,"force_full":true})
   of "semantic":

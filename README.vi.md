@@ -1,6 +1,6 @@
 # LyraCore
 
-[**Tải Windows x64 · 0.3.1**](https://github.com/xanhAD/LyraCore/releases/download/v0.3.1/LyraCore-0.3.1-windows-x64.zip) · [English](README.md)
+[**Tải Windows x64 · 0.4.0**](https://github.com/xanhAD/LyraCore/releases/download/v0.4.0/LyraCore-0.4.0-windows-x64.zip) · [English](README.md)
 
 LyraCore chạy trực tiếp trên Windows, giúp AI gộp truy vấn, bỏ qua mã lặp và lọc log dài ngay trên máy.
 
@@ -10,15 +10,16 @@ LyraCore chạy trực tiếp trên Windows, giúp AI gộp truy vấn, bỏ qua
 2. Mở **LyraCore Desktop → Tiếng Việt → Chọn dự án → Kết nối**.
 3. Chọn Codex (cần [Codex CLI](https://github.com/openai/codex)), Cursor, VS Code, Claude Desktop hoặc Claude Code. Bấm **Tích hợp**, kiểm tra hook nếu có rồi mở lại ứng dụng AI. Với ứng dụng hỗ trợ MCP stdio khác, chọn **MCP khác → Sao chép JSON**.
 
-AI tự chọn khi nào gọi MCP. Bạn có thể đóng Desktop. **Tổng quan** hiển thị phiên bản MCP đang chạy hoặc nhắc mở lại ứng dụng AI. **Hoạt động → Công cụ** xếp hạng từng công cụ theo số token trả về từ khi nâng cấp. LyraCore đếm văn bản bằng `o200k_base`. Hạn mức AI được tính riêng.
+AI tự chọn khi nào gọi MCP. Bạn có thể đóng Desktop. **Tổng quan** hiển thị phiên bản MCP đang chạy hoặc nhắc mở lại ứng dụng AI. **Hoạt động → Công cụ** xếp hạng từng công cụ theo số token trả về từ khi nâng cấp. **Hoạt động → Codex** đọc số token cục bộ khi bạn chọn tab, theo phiên hiện tại hoặc phiên cùng dự án gần nhất tìm thấy trong 7 ngày. Hạn mức AI được tính riêng.
 
 ## Tùy chọn
 
 - Trong **Kết nối**, bật lọc build, test và báo cáo Git chỉ đọc cho Codex, Cursor hoặc Claude Code có hỗ trợ hook.
 - Bật **Cài đặt → Tìm kiếm ngữ nghĩa cục bộ** để tìm mã theo các từ có liên quan trong dự án. Không cần tải mô hình.
-- Bật **Ghi nhớ cấu trúc dự án** rồi chạy `lyracore changes` để tạo mốc. Những lần sau, lệnh này liệt kê tệp mã nguồn đã thay đổi. Dọn bộ nhớ sẽ xóa mốc.
+- Bật **Ghi nhớ cấu trúc dự án** rồi dùng `lyracore resume` để xem lại vị trí mã đã đọc và kết quả kiểm tra gần nhất. Dọn bộ nhớ đệm sẽ xóa các mốc này.
+- Dùng `lyracore doctor` để kiểm tra MCP và hook. Chạy các lệnh tin cậy theo thứ tự với `lyracore check "nimble build" "nimble test"`. Gặp lỗi, LyraCore sẽ dừng.
 
-AI có thể gộp 2–6 truy vấn trong một lần gọi `batch_context`. Với `search_text` hoặc `trace_name`, đặt `remaining=true` để lấy riêng các kết quả chưa xem. Tăng `max_results` để xem thêm khi chạm giới hạn.
+AI dùng `task_context(inspect=true)` để xem mã và nơi gọi, `batch_context` để gộp truy vấn và `remaining=true` để lấy kết quả tìm kiếm chưa xem.
 
 LyraCore không gửi dữ liệu sử dụng về nhà phát triển. Ứng dụng AI có thể chuyển kết quả nó yêu cầu tới nhà cung cấp. Tự cập nhật qua GitHub mặc định tắt.
 

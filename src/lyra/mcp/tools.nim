@@ -113,7 +113,7 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
     let args=op.args.copy()
     if "force_full" in args: args.delete("force_full")
     let repeated=e.views.seenResult($op.action & $args,raw)
-    const cached="[CACHED] unchanged, force_full to restore"
+    const cached="[CACHED]"
     let cut=if raw!=preview: max(0,raw.rfind("\n[Preview.")) else: raw.len
     var saved=false
     if op.action==Action.taskContext and (op.args{"inspect"}.getBool or lookupPlan(op.args{"query"}.getStr).kind==detail):
@@ -132,14 +132,19 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
       for part in parts:
         if part.stop>cut or part.start<cursor: continue
         let content=raw[part.start..<part.stop]
-        if not e.views.delivered(part) and not (part.excerpt and e.views.seenExcerpt(part,content)): continue
         if content.len<=8: continue
+        var replacement=""
+        if e.views.delivered(part) or (part.excerpt and e.views.seenExcerpt(part,content)):
+          replacement="[CACHED]"
+        elif not part.excerpt and part.last>part.first:
+          replacement=e.views.missingRows(part.path,part.stamp,part.first,part.last,content.splitLines,part.first)
+        if replacement.len==0 or replacement.len>=content.len: continue
         body.add raw[cursor..<part.start]
-        body.add "[CACHED]"
+        body.add replacement
         cursor=part.stop
       if cursor>0:
         body.add raw[cursor..^1]
-        if not op.batched: body.add "\n[force_full to restore]"
+        if not op.batched and "force_full" notin raw: body.add "\n[force_full to restore]"
         if body.fits(limit) and body.len<raw.len and tokenCount(body)<tokenCount(raw):
           result=body
           saved=true
@@ -210,6 +215,7 @@ proc execute*(e: Engine, op: Operation): Outcome =
   if a{"remaining"}.getBool and not e.w.compact: fail("remaining requires compact_output")
   let cap=if force or not e.w.compact:0 else:op.budgetFor
   var parts:seq[Fragment]
+  var mapKey=""
   case op.action
   of Action.batchContext: return e.batch(op)
   of Action.readView:
@@ -231,7 +237,8 @@ proc execute*(e: Engine, op: Operation): Outcome =
   of Action.symbolContext:
     result.text = e.traceContext(sym,root,limit,a{"include_body"}.getBool,force,addr parts)
   of Action.listPaths:
-    result.text = e.directoryTree(root,a{"max_depth"}.getInt(4),e.w.compact and not force)
+    result.text = e.directoryTree(root,a{"max_depth"}.getInt(4),e.w.compact and not force,
+      reuse=root=="." and "max_depth" notin a and ("max_tokens" notin a or op.batched))
   of Action.projectBrief:
     if a{"resume"}.getBool:
       result.text=e.resumeProject()
@@ -240,11 +247,12 @@ proc execute*(e: Engine, op: Operation): Outcome =
       e.measure(result.text.len,result.text,extraction,result.text)
       return
     if not a{"resume"}.getBool: result.text = e.repoMap(root,a{"max_tokens"}.getInt(if force:e.w.budget else:min(650,e.w.budget)),
-      a{"focus_files"}.getElems.mapIt(it.getStr), compact=e.w.compact and not force, brief=("max_tokens" notin a))
+      a{"focus_files"}.getElems.mapIt(it.getStr), compact=e.w.compact and not force, brief=("max_tokens" notin a or op.batched),complete=addr mapKey)
   of Action.condenseLog:
     let raw = if file.len>0: readText(e.w.resolve(file), 2*1024*1024)
               else: a{"raw_output"}.getStr
-    result.text = e.filterOutput(raw,a{"output_type"}.getStr("auto"),focus=a{"focus"}.getBool,maxTokens=cap,force=force)
+    result.text = e.filterOutput(raw,a{"output_type"}.getStr("auto"),focus=a{"focus"}.getBool,maxTokens=cap,force=force,
+      logKey=(if file.len>0:"file/" & file else:"stdin"))
   of Action.runTask:
     let run = e.runSmart(a{"command"}.getStr,a{"cwd"}.getStr("."),a{"timeout"}.getInt(60),
       a{"background"}.getBool)
@@ -254,7 +262,9 @@ proc execute*(e: Engine, op: Operation): Outcome =
   result.text = capped(result.text)
   if op.action in CachedTools - {Action.openDefinition}:
     let ceiling=if op.action==Action.projectBrief and cap>0: a{"max_tokens"}.getInt(e.w.budget) else: cap
+    let completeMap=mapKey.len>0 and root=="." and result.text.fits(ceiling)
     result.text=e.deliver(op,result.text,parts,ceiling)
+    if completeMap: e.views.mappedFiles=mapKey
 
 proc invoke*(e: Engine, name: string, args: JsonNode): Outcome =
   defer: e.saveStats()

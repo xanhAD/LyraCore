@@ -1,4 +1,4 @@
-version = "0.4.1"
+version = "0.4.2"
 author = "xanhAD and LyraCore contributors"
 description = "Local code navigation and compact context for MCP clients"
 license = "Proprietary"

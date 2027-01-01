@@ -1,6 +1,6 @@
 # LyraCore
 
-[**Tải Windows x64 · 0.4.1**](https://github.com/xanhAD/LyraCore/releases/download/v0.4.1/LyraCore-0.4.1-windows-x64.zip) · [English](README.md)
+[**Tải Windows x64 · 0.4.2**](https://github.com/xanhAD/LyraCore/releases/download/v0.4.2/LyraCore-0.4.2-windows-x64.zip) · [English](README.md)
 
 LyraCore chạy trực tiếp trên Windows, giúp AI gộp truy vấn, bỏ qua mã lặp và lọc log dài ngay trên máy.
 
@@ -19,7 +19,7 @@ AI tự chọn khi nào gọi MCP. Bạn có thể đóng Desktop. **Tổng quan
 - Bật **Ghi nhớ cấu trúc dự án** rồi dùng `lyracore resume` để xem lại vị trí mã đã đọc và kết quả kiểm tra gần nhất. Dọn bộ nhớ đệm sẽ xóa các mốc này.
 - Dùng `lyracore doctor` để kiểm tra MCP và hook. Chạy các lệnh tin cậy theo thứ tự với `lyracore check "nimble build" "nimble test"`. Gặp lỗi, LyraCore sẽ dừng.
 
-Thử `lyracore inspect "hàm batch ở đâu"`, `lyracore inspect "ai gọi batch và budgetFor"` hoặc `lyracore inspect "src/desktop.nim:42"`. AI có thể hỏi tương tự qua `task_context`.
+Thử `lyracore inspect "hàm batch ở đâu"`, `lyracore inspect "ai gọi batch và budgetFor"` hoặc `lyracore inspect "src/desktop.nim:42"`. AI có thể hỏi tương tự qua `task_context`. Trong chế độ rút gọn, `[CACHED]` đánh dấu nội dung đã gửi trong phiên. Dùng `force_full` để đọc lại đầy đủ.
 
 LyraCore không gửi dữ liệu sử dụng về nhà phát triển. Ứng dụng AI có thể chuyển kết quả nó yêu cầu tới nhà cung cấp. Tự cập nhật qua GitHub mặc định tắt.
 

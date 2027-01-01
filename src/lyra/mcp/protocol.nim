@@ -34,7 +34,7 @@ proc dispatch*(e: Engine, req: JsonNode): JsonNode =
     answer = %*{"protocolVersion":agreed, "serverInfo":{"name":"lyracore","version":Version},
       "capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false},"prompts":{}},
       # Some hosts append these instructions to every tool description.
-      "instructions":"Use task_context for locations, callers or file:line. Set inspect=true for bodies. Batch related lookups. max_tokens ≤ 50000 unless specified."}
+      "instructions":"[CACHED] = seen. force_full restores. max_tokens≤50000."}
   of "ping": discard
   of "tools/list": answer["tools"] = publicCatalog(e.w.allowRun)
   of "tools/call":

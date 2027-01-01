@@ -1,5 +1,5 @@
 import std/[os, strutils, parseutils]
-import ../engine/[workspace, state, views, budget]
+import ../engine/[workspace, state, views, budget, tokenizer]
 import symbols
 
 proc shielded*(path: string): bool =
@@ -117,6 +117,51 @@ proc compactPage(lines: seq[string], first,last: int, seen: seq[Span]): string =
   if seen.len>0: result.add "[force_full to restore]\n"
   if last<lines.len: result.add "[next: start_line=" & $(last+1) & "]"
 
+proc missingRows*(store:ViewStore,path:string,stamp:FileStamp,first,last:int,
+                  lines:seq[string],base=1):string =
+  ## Only contiguous source ranges count. A search excerpt is not a full row.
+  let covered=store.overlaps(path,stamp,first,last)
+  if covered.len==0 or first<base or last-base>=lines.len: return
+  var cursor=first
+  template appendRows(upTo:int) =
+    if cursor<=upTo:
+      if result.len>0: result.add '\n'
+      result.add "L" & $cursor & "-" & $upTo & "\n"
+      for row in cursor..upTo:
+        if row>cursor: result.add '\n'
+        result.add lines[row-base]
+  for span in covered:
+    appendRows(span.first-1)
+    if result.len>0: result.add '\n'
+    result.add "[CACHED] " & $span.first & "-" & $span.last
+    cursor=span.last+1
+  appendRows(last)
+
+proc rangeReply(e:Engine,path:string,stamp:FileStamp,lines:seq[string],
+                spans:seq[Span],original:string,limit:int):string =
+  ## Compose the complete alternative before committing any range. A preview
+  ## that did not fit must never hide its unreturned tail on a later request.
+  var allSeen=true
+  var anySeen=false
+  for span in spans:
+    let a=span.first
+    let b=span.last
+    let chunk=e.views.missingRows(path,stamp,a,b,lines)
+    if result.len>0: result.add '\n'
+    if chunk.len==0:
+      allSeen=false
+      result.add "L" & $a & (if b>a:"-" & $b else:"") & "\n"
+      result.add lines[a-1..b-1].join("\n")
+    else:
+      anySeen=true
+      if not e.views.delivered(Fragment(path:path,stamp:stamp,first:a,last:b)): allSeen=false
+      result.add chunk
+  if allSeen: result="[CACHED]"
+  elif anySeen: result.add "\n[force_full to restore]"
+  if not anySeen or not result.fits(limit) or
+      (original.fits(limit) and tokenCount(result)>=tokenCount(original)):
+    return ""
+
 proc readRanges(e: Engine, path,text,ranges:string, force:bool, limit:int): string =
   ## One file snapshot, up to eight ordered ranges. No intervening lines.
   let lines=text.splitLines
@@ -128,9 +173,11 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool, limit:int): stri
     var spec="#L" & part.strip
     var first,last:int
     parseSuffix(spec,first,last)
-    if spec.len>0 or first<1 or last>count or spans.len>=8 or
+    # Match single-range reads at EOF. Preserve strict start and order checks.
+    if spec.len>0 or first<1 or first>count or spans.len>=8 or
         (spans.len>0 and spans[^1].last>=first):
       fail("Use up to 8 ordered, non-overlapping ranges within the file")
+    last=min(last,count)
     spans.add (first,last)
     if result.len>0:
       result.add '\n'
@@ -146,22 +193,18 @@ proc readRanges(e: Engine, path,text,ranges:string, force:bool, limit:int): stri
       if result.len>MaxReply: fail("Response too large. Select fewer lines")
   inc e.counts.reads
   if e.w.compact:
-    if not force and not result.fits(limit):
-      result=fitText(result,limit)
-      # Undelivered lines are neither cache hits nor savings.
-      e.measure(result.len,result,reading,result)
-      return
-    else:
-      let version=fileVersion(text)
-      var seen=true
-      for span in spans:
-        let prior=e.views.recordRange(path,version,span.first,span.last)
-        if prior.len!=1 or prior[0]!=span: seen=false
-      const note="[CACHED] unchanged, force_full to restore"
-      if seen and not force and result.len>note.len:
-        result=note
+    let stamp=fileVersion(text)
+    if not force:
+      let compact=e.rangeReply(path,stamp,lines,spans,result,limit)
+      if compact.len>0:
+        result=compact
         inc e.counts.hits
-  if result.startsWith("[CACHED]"): inc e.counts.repeatedReads
+        inc e.counts.repeatedReads
+      elif not result.fits(limit):
+        result=fitText(result,limit)
+        e.measure(result.len,result,reading,result)
+        return
+    for span in spans: discard e.views.recordRange(path,stamp,span.first,span.last)
   e.measure(original,result,reading,raw)
 
 proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
@@ -191,15 +234,24 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
     view = selection.body
     baseline=view
     # Definitions and line ranges share a snapshot, even across MCP tools.
-    if e.w.compact and selection.ranges.len in 1..16 and view.fits(limit) and view.len < MaxReply:
-      let snapshot = fileVersion(text)
-      var locations = ""
-      reused=true
-      for span in selection.ranges:
-        let covered=e.views.recordRange(resolved,snapshot,span.first,span.last)
-        if covered.len!=1 or covered[0]!=span: reused=false
-        locations.add " " & $span.first & "-" & $span.last
-      if reused: shorter="[CACHED] " & symbol & locations & " (force_full to restore)"
+    if e.w.compact and selection.ranges.len in 1..16 and view.len < MaxReply:
+      let snapshot=fileVersion(text)
+      if not force:
+        let lines=text.splitLines
+        shorter=e.rangeReply(resolved,snapshot,lines,selection.ranges,view,limit)
+        reused=shorter.len>0
+        if not reused:
+          var plain=""
+          for span in selection.ranges:
+            if plain.len>0: plain.add '\n'
+            plain.add "L" & $span.first & "-" & $span.last & "\n"
+            plain.add lines[span.first-1..span.last-1].join("\n")
+          if plain.fits(limit) and tokenCount(plain)<tokenCount(view):
+            view=plain
+            baseline=plain
+      if view.fits(limit) or reused:
+        for span in selection.ranges:
+          discard e.views.recordRange(resolved,snapshot,span.first,span.last)
   elif shielded(path) and not (force or sliced):
     view = "[Shielded] " & path.extractFilename & " (" & $text.len &
       " bytes). Use query, a line range or force_full."
@@ -278,11 +330,9 @@ proc readSmart*(e: Engine, file: string, startLine = 0, endLine = 0,
   if not force and e.w.compact:
     if previous.status == identical:
       inc e.counts.hits
-      const note = "[CACHED] unchanged, force_full to restore"
-      if view.len >= note.len: result = note
-      elif view.len >= 8: result = "[CACHED]"
+      if view.len>=8 and tokenCount(view)>tokenCount("[CACHED]"): result="[CACHED]"
     else:
-      if shorter.len>0 and shorter.fits(limit) and (shorter.len<view.len or not view.fits(limit)):
+      if shorter.len>0 and shorter.fits(limit) and (not view.fits(limit) or tokenCount(shorter)<tokenCount(view)):
         result=shorter
       if previous.status == edited:
         let patch = diff(previous.before, view)

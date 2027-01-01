@@ -50,7 +50,30 @@ iterator scan(e: Engine, root: string, report: var Report, sourceOnly: bool):
     inc report.files
     yield (path, path.relativePath(e.w.root).slash, path.splitFile.ext.toLowerAscii, text)
 
-proc directoryTree*(e: Engine, root = ".", depth = 4, compact=false): string =
+proc pathSet(names:seq[string]):string =
+  ## Preserve path boundaries even for names with whitespace.
+  var keys=names
+  keys.sort()
+  digest(keys.join("\0"))
+
+proc groupedPaths(names:seq[string]):string =
+  var groups=initOrderedTable[string,seq[string]]()
+  for relative in names:
+    let split=relative.rfind('/')
+    let dir=if split<0:"." else:relative[0..<split]
+    let file=relative[split+1..^1]
+    groups.mgetOrPut(dir,@[]).add file
+  for dir,files in groups:
+    if result.len>0: result.add '\n'
+    if files.len==1:
+      if dir!=".": result.add dir & "/"
+      result.add files[0]
+    else:
+      result.add dir & ":"
+      for file in files:
+        result.add " " & (if file.find(Whitespace)>=0: escape(file) else:file)
+
+proc directoryTree*(e: Engine, root = ".", depth = 4, compact=false, reuse=false): string =
   let dir = e.w.resolve(root,true)
   let listing = e.w.listFiles(root, depth)
   result = dir.lastPathPart & "/\n"
@@ -58,6 +81,16 @@ proc directoryTree*(e: Engine, root = ".", depth = 4, compact=false): string =
   var paths = listing.paths
   paths.sort()
   if compact:
+    if reuse and e.views.mappedFiles.len>0 and not listing.limited and listing.skipped==0:
+      var sources,more:seq[string]
+      for path in paths:
+        if path.splitFile.ext.toLowerAscii in SourceExt:
+          sources.add path.relativePath(e.w.root).slash
+        else: more.add path.relativePath(dir).slash
+      if sources.len>=10 and sources.pathSet==e.views.mappedFiles:
+        let delta="[CACHED] " & $sources.len & " source paths in project_brief. Remaining files:\n" &
+          (if more.len==0:"(none)" else:groupedPaths(more))
+        if delta.len<64000: return result & delta
     var lastDir=""
     for path in paths:
       let relative=path.relativePath(dir).slash
@@ -204,7 +237,17 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
         if includeBody and matches==1:
           candidate=(path,name,text,item.first,item.last)
         if defs.len < limit:
-          defs.add name & ":" & $item.first & "  " & item.signature
+          var signature=item.signature
+          # A multi-line signature can only be elided if every contributing
+          # line was sent verbatim for the same version of this file.
+          if e.w.compact and not force and signature.len>32:
+            let prior=e.views.overlaps(path,fileVersion(text),item.first,min(item.last,item.first+15))
+            if prior.len>0 and prior[0].first==item.first:
+              let lines=text.splitLines
+              if item.first>=1 and prior[0].last<=lines.len:
+                let source=lines[item.first-1..prior[0].last-1].join(" ").splitWhitespace.join(" ")
+                if source.startsWith(signature.splitWhitespace.join(" ")): signature="[CACHED]"
+          defs.add name & ":" & $item.first & "  " & signature
         else: more = true
     if uses.len >= limit:
       more = true
@@ -342,7 +385,7 @@ proc projectChanges*(e:Engine,budget=800):string =
     atomicWrite(path,content)
   else: fail("Linked project memory")
 
-proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], compact = false, brief=false): string =
+proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], compact = false, brief=false, complete:ptr string=nil): string =
   let ceiling = budget*4
   var report: Report
   var files: seq[Module]
@@ -411,7 +454,16 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
         if row.len <= space:
           group.add row
           space -= row.len
-  result.add blocks.join("")
+  if compact and brief and blocks.len>10:
+    var ranked,extras:seq[string]
+    for i,group in blocks:
+      if i<10 or files[i].pinned or group!=files[i].name & "\n": ranked.add group
+      else: extras.add files[i].name
+    let folded=ranked.join("") & groupedPaths(extras) & "\n"
+    if folded.len<blocks.join("").len and tokenCount(folded)<tokenCount(blocks.join("")):
+      result.add folded
+    else: result.add blocks.join("")
+  else: result.add blocks.join("")
   if files.len > blocks.len: result.add "+" & $(files.len - blocks.len) & " more files"
   result = capped(result,ceiling)
   # Keep the wire-size cap and also enforce the requested token limit.
@@ -427,6 +479,9 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
         lo=mid+1
       else: hi=mid
     result=fit
+  elif complete!=nil and compact and brief and files.len==blocks.len and files.len>=10 and
+      not report.limited and report.skipped==0 and result.len<ceiling:
+    complete[]=pathSet(files.mapIt(it.name))
 
 type Match=tuple[score:int,label,body:string,part:Fragment,ident:string,ending:int]
 

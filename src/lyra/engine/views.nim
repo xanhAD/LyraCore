@@ -24,6 +24,7 @@ type
     version: SecureHash
     spans: seq[Span]
   ViewStore* = object
+    mappedFiles*:string
     ranges: Table[string, Coverage]
     excerpts: Table[string, tuple[version, body:SecureHash]]
     clock: Deque[string]

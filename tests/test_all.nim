@@ -213,6 +213,11 @@ suite "Reader":
     args["force_full"]= %true
     check output==e.invoke("read_view",args).text
     check e.counts.reads==4
+  test "an end beyond EOF uses the true line range without another call":
+    let e=engine()
+    let result=e.readSmart("book.txt",ranges="3,98-130")
+    check "L98-100" in result and "Line 100" in result and "Line 97" notin result
+    expect ValueError: discard e.readSmart("book.txt",ranges="102-130")
   test "scattered lines reject invalid or mixed selectors":
     let e=engine()
     for bad in ["0,2","1-4,3","1-3,2-8","3,1",",2","1,", "101","-1","3-1","1,2,3,4,5,6,7,8,9"]:
@@ -1285,6 +1290,94 @@ suite "Targeted requests and local usage diagnostics":
     check top[1].uncached==10 and top[1].output==10
     check rankRecent(data,false).len==1
     check rankRecent(count(100,70,30) & start & count(10,5,2) & finish,true).len==0
+
+suite "Reusing delivered source without dropping unseen content":
+  test "partial ranges share coverage across tool calls, versions and clients":
+    let dir=temp / "coverage"
+    createDir(dir)
+    let file=dir / "partial.nim"
+    let raw=toSeq(1..45).mapIt("discard call" & $it & "(1234, 5678, 9900)").join("\n")
+    writeFile(file,raw)
+    proc fresh():Engine=newEngine(newWorkspace(dir,false,false,cache))
+    let e=fresh()
+    let q= %*{"file_path":"partial.nim","ranges":"2-20,33-39"}
+    discard e.readSmart("partial.nim",4,18)
+    let delta=e.invoke("read_view",q).text
+    check "[CACHED] 4-18" in delta and "call16(" notin delta
+    for n in [2,3,19,20,33,39]: check "call" & $n & "(" in delta
+    check "call25(" notin delta and "call25(" in e.readSmart("partial.nim",25,25)
+    check "[CACHED]" in e.invoke("read_view",q).text
+    check "call16(" in fresh().invoke("read_view",q).text
+    q["force_full"]= %true
+    check "call16(" in e.invoke("read_view",q).text
+    q.delete("force_full")
+    writeFile(file,raw.replace("call16","callXX"))
+    let changed=e.invoke("read_view",q).text
+    check "callXX" in changed and "[CACHED]" notin changed
+
+  test "a clipped alternative may not mark missing rows as seen":
+    let dir=temp / "clipped-overlap"
+    createDir(dir)
+    writeFile(dir/"rows.nim",toSeq(1..120).mapIt("echo \"unique" & $it & " content along the way\"").join("\n"))
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    discard e.readSmart("rows.nim",1,10)
+    let first=e.invoke("read_view",%*{"file_path":"rows.nim","ranges":"1-20,90-100","max_tokens":45}).text
+    check tokenCount(first)<=45
+    check "unique100" in e.readSmart("rows.nim",100,100)
+
+  test "discovery and definitions can share a partial body and preserve formatting":
+    let dir=temp / "definition-reuse"
+    createDir(dir)
+    let code="proc updateBalance() =\n" & toSeq(1..17).mapIt("  discard account(" & $it & ", 100, 200)").join("\n")
+    writeFile(dir/"bank.nim",code)
+    for name in ["open_definition","symbol_context","task_context"]:
+      let e=newEngine(newWorkspace(dir,false,false,cache))
+      discard e.readSmart("bank.nim",1,10)
+      let q=case name
+            of "symbol_context": %*{"symbol_name":"updateBalance","include_body":true}
+            of "task_context": %*{"query":"updateBalance","inspect":true}
+            else: %*{"file_path":"bank.nim","symbol_name":"updateBalance"}
+      let part=e.invoke(name,q).text
+      check "[CACHED]" in part and "account(1," notin part
+      for i in 10..17: check "  discard account(" & $i & "," in part
+      q["force_full"]= %true
+      check "account(1," in e.invoke(name,q).text
+
+  test "project tree reuses only complete and current source inventories":
+    let dir=temp / "map-and-tree"
+    createDir(dir/"src")
+    for i in 1..21: writeFile(dir/"src"/("name" & $i & ".nim"),"proc unit" & $i & "() = discard\n")
+    writeFile(dir/"README.md","Help")
+    proc fresh():Engine=newEngine(newWorkspace(dir,false,false,cache))
+    let e=fresh()
+    let brief=e.invoke("project_brief",%*{}).text
+    for i in 1..21: check "name" & $i & ".nim" in brief
+    let extra=e.invoke("list_paths",%*{}).text
+    check "21 source paths" in extra and "README.md" in extra
+    check "name10.nim" in e.invoke("list_paths",%*{"force_full":true}).text
+    check "name10.nim" in fresh().invoke("list_paths",%*{}).text
+    let limited=fresh()
+    discard limited.invoke("project_brief",%*{"max_tokens":48})
+    check "name10.nim" in limited.invoke("list_paths",%*{}).text
+    removeFile(dir/"src"/"name2.nim")
+    writeFile(dir/"src"/"replacement.nim","discard")
+    let changed=e.invoke("list_paths",%*{}).text
+    check "replacement.nim" in changed and "name2.nim" notin changed and "[CACHED]" notin changed
+
+  test "repeated logs use content and option identity, builds stay visible":
+    let e=engine()
+    let raw="Error: unable to read the build manifest\n  at source.nim:1\n"
+    let args= %*{"raw_output":raw}
+    check "manifest" in e.invoke("condense_log",args).text
+    check "[CACHED]" in e.invoke("condense_log",args).text
+    args["force_full"]= %true
+    check "manifest" in e.invoke("condense_log",args).text
+    args.delete("force_full")
+    args["raw_output"]= %raw.replace("manifest","document")
+    check "document" in e.invoke("condense_log",args).text
+    args["focus"]= %true
+    check "document" in e.invoke("condense_log",args).text
+    for i in 0..1: check "manifest" in e.commandOutput(raw,1)
 
 suite "Local dashboard":
   test "relaunch reclaims the same port for a different project with an open client":

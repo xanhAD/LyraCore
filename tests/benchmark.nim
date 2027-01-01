@@ -57,6 +57,17 @@ proc replay(binary,root:string,scenario="suite"):int64 =
     if "batch_context" in $catalog:
       requests= @[("batch_context",%*{"calls":[{"name":"task_context","arguments":task},
           {"name":"search_text","arguments":task},{"name":"symbol_context","arguments":symbol}]},"[3]")]
+  of "overlap":
+    let path="src/lyra/mcp/tools.nim"
+    let source=readFile(root / path).replace("\r\n","\n")
+    let first=source.find("proc batch(")
+    let stop=source.find("\nproc ",max(0,first))
+    if first>=0 and stop>first:
+      let start=1+source[0..<first].count('\n')
+      let lines=source[first..<stop].strip.splitLines
+      let cut=start+lines.len div 2
+      requests= @[("read_view",%*{"file_path":path,"ranges": $start & "-" & $cut},"proc batch("),
+        ("open_definition",%*{"file_path":path,"symbol_name":"batch"},lines[^1].strip)]
   of "location":
     if "proc batch(" in readFile(root / "src" / "lyra" / "mcp" / "tools.nim") and "\"inspect\"" in $catalog:
       requests= @[("task_context",%*{"query":"hàm batch ở đâu","inspect":true},"proc batch(")]
@@ -87,11 +98,25 @@ proc replay(binary,root:string,scenario="suite"):int64 =
   for (name,args,marker) in requests:
     let reply=rpc("tools/call",%*{"name":name,"arguments":args})
     let body=reply["content"][0]["text"].getStr
-    if reply["isError"].getBool or marker notin body: fail("Missing expected result for " & name)
-    if scenario=="inspect": seen.add body & "\n"
+    let cachedPaths=name=="list_paths" and "source paths in project_brief" in body and "README.md" in body
+    let cachedDefinition=name=="symbol_context" and "proc readSmart" in seen and
+      "reader.nim:" in body and "[CACHED]" in body and "Usage candidates" in body and "tools.nim:" in body
+    if reply["isError"].getBool or (marker notin body and not cachedPaths and not cachedDefinition):
+      fail("Missing expected result for " & name)
+    seen.add body & "\n"
     let n=tokenCount(body)
     result+=n
     if scenario=="suite": echo "  ",name,"  ",n
+  if scenario=="overlap" and requests.len>0:
+    let source=readFile(root / "src" / "lyra" / "mcp" / "tools.nim").replace("\r\n","\n")
+    let first=source.find("proc batch(")
+    let stop=source.find("\nproc ",first)
+    var offset=0
+    for line in source[first..<stop].strip.splitLines:
+      if line.strip.len==0: continue
+      let pos=seen.find(line.strip,offset)
+      if pos<0: fail("Missing batch line across replies")
+      offset=pos+line.strip.len
   if scenario=="inspect" and requests.len>0:
     let source=readFile(root / "src" / "lyra" / "mcp" / "tools.nim").replace("\r\n","\n")
     for name in ["batch","budgetFor"]:
@@ -106,7 +131,7 @@ if paramCount()==3:
   let before=replay(paramStr(1),paramStr(3))
   let after=replay(paramStr(2),paramStr(3))
   echo "Response text reduction: ",(100.0-100.0*after.float/before.float).formatFloat(ffDecimal,1),"%"
-  for scenario in ["separate","batch","recover","inspect","location"]:
+  for scenario in ["separate","batch","recover","inspect","location","overlap"]:
     let x=replay(paramStr(1),paramStr(3),scenario)
     let y=replay(paramStr(2),paramStr(3),scenario)
     if x>0 and y>0: echo scenario,": ",x," -> ",y

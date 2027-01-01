@@ -1,6 +1,6 @@
 # LyraCore
 
-[**Download Windows x64 · 0.4.1**](https://github.com/xanhAD/LyraCore/releases/download/v0.4.1/LyraCore-0.4.1-windows-x64.zip) · [Tiếng Việt](README.vi.md)
+[**Download Windows x64 · 0.4.2**](https://github.com/xanhAD/LyraCore/releases/download/v0.4.2/LyraCore-0.4.2-windows-x64.zip) · [Tiếng Việt](README.vi.md)
 
 LyraCore is a native Windows app and local MCP server. It groups related lookups, skips repeated code and trims noisy terminal output.
 
@@ -19,7 +19,7 @@ Your AI client decides when to call MCP. Desktop can stay closed. **Overview** s
 - Enable **Remember project structure** to resume the last inspected locations and check result with `lyracore resume`. Clearing the cache removes them.
 - Run `lyracore doctor` to check MCP and hook status. Run trusted commands in order with `lyracore check "nimble build" "nimble test"`. It stops on the first failure.
 
-Try `lyracore inspect "where is batch defined"`, `lyracore inspect "who calls batch and budgetFor"` or `lyracore inspect "src/desktop.nim:42"`. AI clients can ask the same questions through `task_context`.
+Try `lyracore inspect "where is batch defined"`, `lyracore inspect "who calls batch and budgetFor"` or `lyracore inspect "src/desktop.nim:42"`. AI clients can ask the same questions through `task_context`. In compact mode, `[CACHED]` marks content already sent in this session. Use `force_full` for a fresh copy.
 
 No telemetry. Your AI app receives requested results and may send them to its provider. Automatic GitHub updates are off by default.
 

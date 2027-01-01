@@ -1,5 +1,5 @@
 import std/[os, osproc, streams, strutils, times, monotimes, unicode]
-import ../engine/[workspace, state, budget, progress]
+import ../engine/[workspace, state, budget, progress, views, tokenizer]
 when not defined(windows):
   import std/posix
 
@@ -165,10 +165,19 @@ proc logPreview(text:string,limit:int,canRestore:bool):string =
     result=fitText(slice & note,limit,note)
 
 proc filterOutput*(e: Engine, text: string, mode = "auto", failed = false, focus = false,
-                   maxTokens=LogBudget, force=false, lead=""): string =
+                   maxTokens=LogBudget, force=false, lead="", logKey=""): string =
   let compact=e.w.compact and not force
   let body=summarizeLog(text,mode,failed,compact,focus)
   result=lead & (if compact:logPreview(body,maxTokens,lead.len==0) else:body)
+  # Only compare explicit, repeatable MCP log lookups. Never suppress the
+  # result of a fresh build or retain log text in the session journal.
+  if compact and logKey.len>0 and result.len<=MaxReply:
+    let key="log/" & $(%*[logKey,mode,focus,maxTokens])
+    let same=e.views.seenResult(key,text)
+    if same and tokenCount(result)>tokenCount("[CACHED]"):
+      result="[CACHED]"
+      inc e.counts.hits
+      inc e.counts.repeatedReads
   e.measure(text.len,result,logs,text)
 
 proc commandOutput*(e:Engine,log:string,code:int,lead=""):string =

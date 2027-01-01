@@ -9,5 +9,6 @@ Keep tool output small. Batch independent checks, narrow large reads, and report
 ## Releases
 
 Keep the current version for documentation, packaging, licensing and folder cleanup.
-Batch small fixes into occasional patch releases. Reserve minor versions for substantial features.
+Group fixes and features into patch releases on the 0.4.x line (0.4.1, 0.4.2, …, 0.4.10).
+Increase only the final number unless the project owner explicitly requests a different version line.
 Keep LyraCore terms and third-party notices together in LICENSE.

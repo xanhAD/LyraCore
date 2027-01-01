@@ -3,7 +3,12 @@
 import std/[os, strutils, times, algorithm, json]
 import ../engine/[workspace,state]
 
+type TurnTotal* = object
+  started*:string
+  uncached*,cached*,output*:int64
+
 type CodexUsage* = object
+  top*:seq[TurnTotal]
   found*,active*,otherFolder*:bool
   uncached*,cached*,output*,reasoning*:int64
 
@@ -22,6 +27,54 @@ proc parseTotals*(line:string):CodexUsage =
         cached notin 0'i64..input or reasoning notin 0'i64..output: return
     result=CodexUsage(found:true,uncached:input-cached,cached:cached,output:output,reasoning:reasoning)
   except CatchableError: discard
+
+proc rankRecent*(tail:string,fromStart:bool):seq[TurnTotal] =
+  ## Use cumulative snapshots on either side of completed turns. A partial
+  ## first turn, a reset or a missing baseline must never inflate a total.
+  var prior=CodexUsage(found:fromStart)
+  var baseline:CodexUsage
+  var active=false
+  var clock=""
+  var start=0
+  while start<tail.len:
+    let stop=tail.find('\n',start)
+    if stop<0: break
+    let first=start
+    start=stop+1
+    if (first==0 and not fromStart) or stop-first>65536: continue
+    let line=tail[first..<stop]
+    if "\"event_msg\"" notin line: continue
+    if "\"token_count\"" in line:
+      let current=parseTotals(line)
+      if current.found:
+        if current.uncached+current.cached<prior.uncached+prior.cached or current.output<prior.output:
+          active=false
+        prior=current
+      continue
+    if "\"task_started\"" notin line and "\"task_complete\"" notin line and
+        "\"turn_aborted\"" notin line: continue
+    try:
+      let entry=parseJson(line)
+      if entry{"type"}.getStr!="event_msg": continue
+      case entry{"payload","type"}.getStr
+      of "task_started":
+        baseline=prior
+        let stamp=entry{"timestamp"}.getStr
+        active=prior.found and stamp.len>=19 and stamp[0..18].allCharsInSet(Digits+{'T','-',':'})
+        if active: clock=stamp[5..9] & " " & stamp[11..18]
+      of "turn_aborted": active=false
+      of "task_complete":
+        if not active: continue
+        active=false
+        let fresh=prior.uncached-baseline.uncached
+        let generated=prior.output-baseline.output
+        let reused=prior.cached-baseline.cached
+        if min(fresh,min(generated,reused))<0 or fresh+generated==0: continue
+        result.add TurnTotal(started:clock,uncached:fresh,cached:reused,output:generated)
+        result.sort(proc(a,b:TurnTotal):int = cmp(b.uncached+b.output,a.uncached+a.output))
+        if result.len>3: result.setLen(3)
+      else: discard
+    except CatchableError: discard
 
 proc chunk(f:File,n:int):string =
   result=newString(n)
@@ -42,7 +95,7 @@ proc readTotals(path,project,thread:string):CodexUsage =
   if thread.len>0:
     if first{"payload","id"}.getStr!=thread: return
   elif not same: return
-  let bytes=min(size,1024*1024).int
+  let bytes=min(size,4*1024*1024).int
   f.setFilePos(size-bytes)
   let tail=f.chunk(bytes)
   var finish=tail.len
@@ -53,6 +106,7 @@ proc readTotals(path,project,thread:string):CodexUsage =
       let usage=parseTotals(tail[pos+1..<finish])
       if usage.found:
         result=usage
+        result.top=rankRecent(tail,size==bytes)
         result.active=thread.len>0
         result.otherFolder=not same
         return
@@ -98,3 +152,5 @@ proc usageSummary*(e:Engine):string =
   if usage.otherFolder: result.add " (different starting folder)"
   result.add "\nUncached input " & $usage.uncached & " · cached input " & $usage.cached &
     " · output " & $usage.output & " (includes reasoning " & $usage.reasoning & ")"
+  for turn in usage.top:
+    result.add "\n" & turn.started & " UTC · new input + output " & $(turn.uncached+turn.output)

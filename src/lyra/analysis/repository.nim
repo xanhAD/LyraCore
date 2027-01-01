@@ -1,6 +1,6 @@
 import std/[os, strutils, sets, tables, algorithm, editdistance, sequtils]
 import ../engine/[workspace, state, views, tokenizer, budget]
-import symbols, reader, semantics
+import symbols, reader, semantics, intent
 
 type
   Report = object
@@ -111,8 +111,35 @@ proc findSymbol*(e: Engine, query: string, root = ".", exact = false, limit = 15
     result.add line & "\n"
   result.add r.summary
 
+proc matchingLine*(raw,query:string,width:int,force=false,identifier=false):string =
+  ## Byte budgets are independent of Unicode code point boundaries.
+  ## Always retain the literal hit, even when it is larger than the preview.
+  let line=raw.strip
+  if line.len<=width or (force and line.len<=MaxReply-1024): return line
+  let lower=line.toLowerAscii
+  let needle=query.toLowerAscii
+  var pos=line.find(query)
+  if pos<0: pos=lower.find(needle)
+  var n=query.len
+  if pos<0 and identifier:
+    for word in identifiers(line):
+      if word.toLowerAscii.replace("_","")==needle.replace("_",""):
+        pos=line.find(word)
+        n=word.len
+        break
+  if pos<0: return capped(line,width)
+  let size=max(n+24,width-8)
+  var first=max(0,min(pos-(size-n) div 2,line.len-size))
+  while first>0 and (ord(line[first]) and 0xc0)==0x80: dec first
+  let last=min(line.len,first+size+3)
+  var stop=last
+  while stop<line.len and (ord(line[stop]) and 0xc0)==0x80: inc stop
+  if first>0: result.add "… "
+  result.add line[first..<stop]
+  if stop<line.len: result.add " …"
+
 proc search*(e: Engine, q: string, root = ".", limit = 25,
-             references = true, sensitive = true, parts:ptr seq[Fragment]=nil, remaining=false): string =
+             references = true, sensitive = true, parts:ptr seq[Fragment]=nil, remaining=false, force=false): string =
   if q.len == 0: fail("Empty query")
   var r: Report
   var count, omitted: int
@@ -134,7 +161,7 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
       if not stamped and (parts!=nil or remaining):
         stamp=fileVersion(text)
         stamped=true
-      let body=capped(lines[row-1].strip,320)
+      let body=matchingLine(lines[row-1],q,320,force,references)
       var part=Fragment(path:path,stamp:stamp,first:row,last:row,excerpt:true,secondary:secondary)
       if remaining and (e.views.delivered(part) or e.views.seenExcerpt(part,body)):
         inc omitted
@@ -195,7 +222,7 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
         break
       let prefix=if firstUse or not e.w.compact: name & ":" else: "  "
       let label=prefix & $row & "  "
-      uses.add label & capped(lines[row-1].strip,300)
+      uses.add label & matchingLine(lines[row-1],symbol,300,force,true)
       if parts!=nil:
         hits.add Fragment(path:path,stamp:stamp,first:row,last:row,start:offset+label.len,
           stop:offset+uses[^1].len,excerpt:true,secondary:secondary)
@@ -404,26 +431,34 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
 type Match=tuple[score:int,label,body:string,part:Fragment,ident:string,ending:int]
 
 proc inspectRanked(e:Engine,best:seq[Match],terms:seq[string],root:string,
-                   budget:int,parts:ptr seq[Fragment]):string =
+                   budget:int,parts:ptr seq[Fragment],callsOnly=false):string =
   ## Return the declaration when it fits. For large definitions use the
   ## signature and a window around the most relevant matching line.
   let cap=if budget<=0:MaxReply else:budget
   let main=best[0]
   var shown:seq[Fragment]
+  var names:seq[string]
+  var fileTexts=initTable[string,string]()
   for hit in best:
     if hit.score*2<main.score or shown.len>=4: break
     var h=hit.part
     let name=h.path.relativePath(e.w.root).slash
     let path=e.w.resolve(name)
-    let text=readText(path,MaxSource)
+    if not fileTexts.hasKey(path): fileTexts[path]=readText(path,MaxSource)
+    let text=fileTexts[path]
     if fileVersion(text).fingerprint!=h.stamp.fingerprint: fail("File changed during lookup. Retry.")
     let lines=text.splitLines
     let last=min(lines.len,hit.ending)
     if h.first notin 1..last: continue
+    if hit.ident notin names: names.add hit.ident
+    if callsOnly:
+      if names.len==4: break
+      continue
     var a=h.first
     var b=last
     let remaining=max(32,cap-tokenCount(result).int)
-    let room=if budget<=0:remaining else:max(32,remaining-min(128,cap div 4))
+    let reserve=if best.len>1:min(160,cap div 4) else:min(96,cap div 4)
+    let room=if budget<=0:remaining else:max(32,remaining-reserve)
     var body=if last-a<150 or budget<=0:lines[a-1..last-1].join("\n") else:""
     var head=name & ":" & $a & "-" & $last & "\n"
     if budget>0 and (body.len==0 or not fits(head & body,room)):
@@ -456,42 +491,112 @@ proc inspectRanked(e:Engine,best:seq[Match],terms:seq[string],root:string,
     shown.add h
     if parts!=nil: parts[].add h
     if tokenCount(result)>=cap-32: return
+  # Resolve all requested symbols in one pass and divide the available
+  # space fairly. Show line numbers for references already inside the bodies.
   var report:Report
-  var uses=0
+  type Ref = tuple[label,body:string,part:Fragment]
+  var samples=newSeq[seq[Ref]](names.len)
+  let take=if names.len==1:3 else:2
   for (path,name,ext,text) in scan(e,root,report,true):
     let idx=e.indexSource(path,text)
-    let rows=idx.referenceLines(text,ext,main.ident)
-    if rows.len==0: continue
-    let lines=text.splitLines
-    let stamp=fileVersion(text)
-    for row in rows:
-      if row notin 1..lines.len or shown.anyIt(it.path==path and row in it.first..it.last): continue
-      if idx.items.anyIt(it.first==row and sameName(it.name,main.ident,ext)): continue
-      let lead=(if uses==0:"Uses of " & main.ident & " (sample)\n" else:"") & name & ":" & $row & "  "
-      let body=capped(lines[row-1].strip,180)
-      if not fits(result & lead & body & "\n",cap): return
-      result.add lead
-      let offset=result.len
-      result.add body
-      if parts!=nil:
-        parts[].add Fragment(path:path,stamp:stamp,first:row,last:row,start:offset,stop:result.len,excerpt:true)
+    var lines:seq[string]
+    var stamp:FileStamp
+    for index,symbol in names:
+      if samples[index].len>=take: continue
+      let rows=idx.referenceLines(text,ext,symbol)
+      if rows.len==0: continue
+      if lines.len==0:
+        lines=text.splitLines
+        stamp=fileVersion(text)
+      for row in rows:
+        if row notin 1..lines.len: continue
+        if idx.items.anyIt(it.first==row and sameName(it.name,symbol,ext)): continue
+        let inside=shown.anyIt(it.path==path and row in it.first..it.last)
+        if inside and names.len==1: continue
+        let body=if inside or names.len>1:"" else:matchingLine(lines[row-1],symbol,180,identifier=true)
+        samples[index].add (name & ":" & $row,body,
+          Fragment(path:path,stamp:stamp,first:row,last:row,excerpt:true))
+        if samples[index].len>=take: break
+    if samples.allIt(it.len>=take): break
+  for j,symbol in names:
+    if samples[j].len==0: continue
+    var lead="Uses of " & symbol & " (sample)\n"
+    if names.len>1:
+      let line="Uses of " & symbol & " · " & samples[j].mapIt(it.label).join(", ") & "\n"
+      if fits(result & line,cap): result.add line
+      elif fits(result & lead & samples[j][0].label & "\n",cap):
+        result.add lead & samples[j][0].label & "\n"
+      continue
+    for sample in samples[j]:
+      let start=lead & sample.label
+      if not fits(result & start & "  " & sample.body & "\n",cap):
+        if fits(result & start & "\n",cap): result.add start & "\n"
+        break
+      result.add start & "  "
+      var h=sample.part
+      h.start=result.len
+      result.add sample.body
+      h.stop=result.len
+      if parts!=nil: parts[].add h
       result.add "\n"
-      inc uses
-      if uses>=3: return
+      lead=""
   result.add report.summary
+  if callsOnly and result.len==0: result="No uses found."
+
+proc diagnosticWindow(e:Engine,query,root:string,budget:int,parts:ptr seq[Fragment]):string =
+  # Compiler references like src/foo.nim(24, 7), app.ts:24:3 or app.ts#L24.
+  # Restrict this shortcut to relative source paths in the requested scope.
+  let raw=query.strip
+  for i,c in raw:
+    if c notin {':','(','#'} or i<3: continue
+    var pos=i+1
+    if c=='#' and pos<raw.len and raw[pos]=='L': inc pos
+    let start=pos
+    while pos<raw.len and raw[pos] in Digits: inc pos
+    if pos==start or pos-start>7: continue
+    if pos<raw.len and raw[pos] notin {' ',':',',',')'}: continue
+    let name=raw[0..<i].strip
+    if name.isAbsolute or name.splitFile.ext.toLowerAscii notin SourceExt: continue
+    let path=e.w.resolve(root/name)
+    if not path.isRelativeTo(e.w.resolve(root,true)) or shielded(path): fail("Unsupported source location")
+    let text=readText(path,MaxSource)
+    let lines=text.splitLines
+    let line=parseInt(raw[start..<pos])
+    if line notin 1..lines.len: fail("Line outside source file")
+    let label=path.relativePath(e.w.root).slash
+    for radius in countdown(3,0):
+      let a=max(1,line-radius)
+      let b=min(lines.len,line+radius)
+      let head=label & ":" & $a & "-" & $b & " (L" & $line & ")\n"
+      let body=lines[a-1..b-1].join("\n")
+      if radius>0 and not fits(head & body,budget): continue
+      if parts!=nil:
+        parts[].add Fragment(path:path,stamp:fileVersion(text),first:a,last:b,
+          start:head.len,stop:head.len+body.len)
+      return head & body
 
 proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=nil,
                   semantic=false, adaptive=false, inspect=false, budget=880):string =
   ## Local lexical ranking. Never execute the task or send a prompt elsewhere.
+  let window=e.diagnosticWindow(query,root,budget,parts)
+  if window.len>0: return window
+  let plan=lookupPlan(query)
+  let targeted=plan.words.len>0 and plan.kind!=ranked
+  let input=if targeted: plan.words.join(" ") else: query
+  if plan.kind==locations and plan.words.len==1:
+    let located=e.findSymbol(plan.words[0],root,true,limit)
+    if not located.startsWith("No definition"): return located
+  let expandBody=inspect or plan.kind in {detail,callers}
   var terms:seq[string]
-  for token in identifiers(query.toLowerAscii):
+  for token in identifiers(input.toLowerAscii):
     if token.len in 2..96 and token notin terms and token notin
         ["the","how","can","and","for","fix","where","with","this","from","find","code","does","please"]:
       terms.add token
       if terms.len>=12: break
-  if terms.len==0: fail("Include a filename, identifier or task keyword")
+  if terms.len==0 and plan.concepts.len==0: fail("Include a filename, identifier or task keyword")
   let wantsTests=terms.anyIt(it in ["test","tests","spec","fixture","fixtures","benchmark"])
   # MCP names and code frequently differ only in casing, separators or a context suffix.
+  let originalWords=input.splitWhitespace
   var primary,keys:seq[string]
   for term in terms:
     let flat=term.replace("_","")
@@ -535,6 +640,14 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
         elif term in signature: score+=5
         if term in filename: inc score
       if flat in primary: score+=52
+      var concepts=0
+      for conceptWord in plan.concepts:
+        if conceptWord in ident:
+          score+=18
+          inc concepts
+        elif conceptWord in filename: score+=2
+      if concepts>=2: score+=24
+      if score>0 and ident!=sym.name and sym.name in originalWords: score+=4
       if score==0: continue
       if matched>=2: score+=10
       if tier==2 and wantsTests: score+=9
@@ -589,10 +702,17 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
         except CatchableError: continue
       best.sort(order)
       if best.len>limit: best.setLen(limit)
-  if inspect:
+  if plan.kind==locations and best.len>0:
+    for h in best:
+      if h.score*2<best[0].score: break
+      result.add h.label & "  " & h.ident & "\n"
+    return result & report.summary
+  if expandBody:
     if best.len==0:
-      return e.search(query,root,min(6,limit),false,false,parts)
-    return e.inspectRanked(best,terms,root,budget,parts) & report.summary
+      return e.search(input,root,min(6,limit),plan.kind==callers,false,parts)
+    if adaptive and best.len>1 and plan.concepts.len>0:
+      while best.len>1 and (best.len>2 or best[^1].score*4<best[0].score*3): best.setLen(best.len-1)
+    return e.inspectRanked(best,terms,root,budget,parts,plan.kind==callers) & report.summary
   for item in best:
     # Avoid unrelated snippets after an unambiguous implementation hit.
     if adaptive and best[0].score>=(if semantic:52 else:29) and item.score*5<best[0].score*3: break

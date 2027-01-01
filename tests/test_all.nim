@@ -1188,6 +1188,95 @@ suite "Focused tasks, saved progress, and Codex accounting":
     e.controls.privateMode=true
     check not e.codexUsage(dir,tid).found
 
+suite "Targeted requests and local usage diagnostics":
+  test "Vietnamese and English location queries return the exact signature without its body":
+    let dir=temp / "intent"
+    createDir(dir)
+    writeFile(dir / "router.nim","proc assignTicket() =\n  discard sensitiveDetail()\n")
+    for query in ["hàm assignTicket ở đâu?", "vi tri ham assignTicket", "where is assignTicket defined?"]:
+      let e=newEngine(newWorkspace(dir,false,false,cache))
+      let answer=e.invoke("task_context",%*{"query":query,"inspect":true}).text
+      check "router.nim:1" in answer and "assignTicket" in answer and "sensitiveDetail" notin answer
+      check tokenCount(answer)<40
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    check "sensitiveDetail" in e.invoke("task_context",%*{"query":"giải thích assignTicket"}).text
+
+  test "two targets have two distinct usage samples with or without their bodies":
+    let dir=temp / "two-targets"
+    createDir(dir)
+    writeFile(dir / "engine.nim","proc readItem() = discard bodyOne()\nproc saveItem() = discard bodyTwo()\n")
+    writeFile(dir / "main.nim","readItem()\nsaveItem()\n")
+    for query in ["ai gọi readItem và saveItem", "who calls readItem and saveItem", "readItem saveItem"]:
+      let e=newEngine(newWorkspace(dir,false,false,cache))
+      let body=e.invoke("task_context",%*{"query":query,"inspect":true}).text
+      check "Uses of readItem" in body and "Uses of saveItem" in body
+      check "main.nim:1" in body and "main.nim:2" in body
+      check ("bodyOne" in body)==query.startsWith("readItem")
+      check ("bodyTwo" in body)==query.startsWith("readItem")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    check tokenCount(e.invoke("task_context",%*{"query":"ai gọi readItem và saveItem","max_tokens":40}).text)<=40
+
+  test "natural Vietnamese UI and statistics requests rank implementations":
+    let dir=temp / "native-search"
+    createDir(dir)
+    writeFile(dir / "code.nim","type Token = int\nproc toolStats() = discard\nproc draw() = discard\nproc filterOutput() = discard\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    for (q,marker) in [("vẽ giao diện cửa sổ","draw"),("thống kê token theo công cụ","toolStats"),("giam dung luong log","filterOutput")]:
+      check marker in e.taskContext(q,".",1)
+
+  test "diagnostic positions skip global search and honor workspace scope":
+    let dir=temp / "jump"
+    createDir(dir / "nested")
+    writeFile(dir / "jump.nim",toSeq(1..20).mapIt("discard fn(" & $it & ")").join("\n"))
+    for q in ["jump.nim:12:3","jump.nim(12, 3) Error: failure","jump.nim#L12"]:
+      let e=newEngine(newWorkspace(dir,false,false,cache))
+      let body=e.invoke("task_context",%*{"query":q}).text
+      check "fn(12)" in body and "fn(1)" notin body and e.counts.analyzed==0
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    expect ValueError: discard e.taskContext("../jump.nim:12","nested",1)
+    expect ValueError: discard e.taskContext("jump.nim:21",".",1)
+
+  test "a long UTF-8 hit retains the needle and full retrieval restores both ends":
+    let dir=temp / "wide"
+    createDir(dir)
+    let raw="discard \"BEGIN" & "đồ".repeat(300) & "TargetKey" & "ñ".repeat(330) & "END\""
+    writeFile(dir / "wide.nim",raw)
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let args= %*{"query":"targetkey","ignore_case":true}
+    let part=e.invoke("search_text",args).text
+    check validateUtf8(part) == -1 and "TargetKey" in part and "BEGIN" notin part
+    args["remaining"]= %true
+    check "No unseen" in e.invoke("search_text",args).text
+    args.delete("remaining")
+    args["force_full"]= %true
+    check raw in e.invoke("search_text",args).text
+
+  test "runner summaries survive quiet checks even after many warnings":
+    for line in ["=== 217 passed in 0.48s ===","Tests: 63 passed, 63 total","Test Files  3 passed (3)",
+                 "test result: ok. 17 passed","Tests run: 8, Failures: 0","Ran 12 tests in 0.01s",
+                 "ok\tproject/pkg\t0.5s","7 passing (32ms)"]:
+      check isTestSummary(line)
+    check not isTestSummary("downloaded 1 package")
+    let run=engine(true).runChecks(@["echo 217 passed in 0.48s"])
+    check run.code==0 and "217 passed" in run.output
+
+  test "rank completed turn deltas by new input and output, ignoring cache and incomplete records":
+    proc event(kind:string):string =
+      $(%*{"type":"event_msg","timestamp":"2027-01-01T12:45:30.123Z","payload":{"type":kind}}) & "\n"
+    proc count(input,cached,output:int):string =
+      $(%*{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{
+        "input_tokens":input,"cached_input_tokens":cached,"output_tokens":output}}}}) & "\n"
+    let start=event("task_started")
+    let finish=event("task_complete")
+    let data=start & count(1000,990,10) & finish & start & count(1100,1000,80) & finish &
+      start & count(2000,1000,90) & event("turn_aborted") & start & count(4000,1200,900)
+    let top=rankRecent(data,true)
+    require top.len==2
+    check top[0].uncached==90 and top[0].output==70 and top[0].cached==10
+    check top[1].uncached==10 and top[1].output==10
+    check rankRecent(data,false).len==1
+    check rankRecent(count(100,70,30) & start & count(10,5,2) & finish,true).len==0
+
 suite "Local dashboard":
   test "relaunch reclaims the same port for a different project with an open client":
     let exe = getAppDir() / addFileExt("lyracore", ExeExt)

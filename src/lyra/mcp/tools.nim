@@ -1,7 +1,7 @@
 ## The CLI and MCP transports dispatch the same validated operation.
 import std/[sequtils,strutils]
 import ../engine/[workspace, state, views, budget, tokenizer, progress]
-import ../analysis/[symbols, reader, repository]
+import ../analysis/[symbols, reader, repository, intent]
 import ../app/terminal
 import catalog
 export catalog
@@ -22,7 +22,9 @@ proc budgetFor(op:Operation):int =
   if op.args{"remaining"}.getBool: return 800
   if op.action==Action.symbolContext and op.args{"include_body"}.getBool: return 980
   if op.action==Action.taskContext:
-    if op.args{"inspect"}.getBool: return 880
+    let q=op.args{"query"}.getStr
+    let plan=lookupPlan(q)
+    if op.args{"inspect"}.getBool or plan.kind!=ranked: return plan.recommended(q,op.args{"inspect"}.getBool)
     let words=op.args{"query"}.getStr.splitWhitespace.len
     if words>=5: return 620
     if words==1 and "max_results" notin op.args: return 360
@@ -114,7 +116,7 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
     const cached="[CACHED] unchanged, force_full to restore"
     let cut=if raw!=preview: max(0,raw.rfind("\n[Preview.")) else: raw.len
     var saved=false
-    if op.action==Action.taskContext and op.args{"inspect"}.getBool:
+    if op.action==Action.taskContext and (op.args{"inspect"}.getBool or lookupPlan(op.args{"query"}.getStr).kind==detail):
       e.saveFocus(parts,cut)
     if limit>0 and op.args{"remaining"}.getBool and parts.len>0 and parts[0].stop>cut:
       # A truncated first line cannot move the cursor. Return a usable budget,
@@ -221,8 +223,8 @@ proc execute*(e: Engine, op: Operation): Outcome =
     result.text = outline(text,e.indexFile(path,text))
   of Action.locateName:
     result.text = e.findSymbol(query,root,a{"exact"}.getBool,a{"max_results"}.getInt(15))
-  of Action.traceName: result.text = e.search(sym,root,limit,parts=addr parts,remaining=a{"remaining"}.getBool)
-  of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool,addr parts,a{"remaining"}.getBool)
+  of Action.traceName: result.text = e.search(sym,root,limit,parts=addr parts,remaining=a{"remaining"}.getBool,force=force)
+  of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool,addr parts,a{"remaining"}.getBool,force)
   of Action.taskContext:
     result.text=e.taskContext(query,root,a{"max_results"}.getInt(4),addr parts,a{"semantic"}.getBool(e.controls.semantic),
       cap>0 and "max_results" notin a,a{"inspect"}.getBool,cap)

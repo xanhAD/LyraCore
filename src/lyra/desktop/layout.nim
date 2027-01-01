@@ -454,6 +454,29 @@ proc activityPage(a:var App,c:Canvas,w:int) =
         let value = if j==2 and row.extra>0: "−" & number(row.extra) else: number(n)
         c.label(value,cols[j+1],y,118,36,14,if j==2:accent else:ink,j==2,right)
   c.box(x,371,w,292,panel,16,edge)
+  if a.period==5 and not a.engine.controls.privateMode and not a.engine.controls.paused:
+    let top=a.codex.top
+    c.label(tr("Largest recent turns","Lượt dùng nhiều token"),x+22,388,314,30,17,ink,true)
+    c.label(tr("Ranked by uncached input + output","Xếp theo đầu vào mới + đầu ra"),x+w-426,388,403,30,13,sub,false,right)
+    if top.len==0:
+      c.label(tr("No complete turns in the recent local log.","Chưa có lượt hoàn chỉnh trong phần nhật ký gần nhất."),x+22,462,w-44,40,14,sub,false,center)
+    else:
+      let col=(w-235) div 4
+      c.label(tr("Start (UTC)","Bắt đầu (UTC)"),x+23,426,170,24,13,soft,true)
+      for i,title in [tr("New input","Đầu vào mới"),tr("Cached","Có cache"),tr("Output","Đầu ra"),tr("New + out","Mới + ra")]:
+        c.label(title,x+w-23-(4-i)*col,426,col,24,13,soft,true,right)
+      let peak=top[0].uncached+top[0].output
+      for i,t in top:
+        let y=457+i*51
+        let total=t.uncached+t.output
+        c.label(t.started,x+23,y,189,27,14,ink,true,mono=true)
+        for k,v in [t.uncached,t.cached,t.output,total]:
+          c.label(number(v),x+w-23-(4-k)*col,y,col,27,14,if k==3:accent else:ink,k==3,right)
+        c.box(x+23,y+32,w-46,4,edge,2)
+        let width=max(2,int(round((w-46).float*total.float/peak.float*a.progress(a.animAt,520))))
+        c.box(x+23,y+32,width,4,if i==0:accent else:blue,2)
+    c.label(tr("Last 4 MiB of this chat · cached input excluded from ranking","4 MiB cuối phiên · không tính đầu vào cache khi xếp hạng"),x+22,620,w-44,27,13,sub)
+    return
   c.label(tr("Recent activity","Hoạt động gần đây"),x+22,390,289,30,18,ink,true)
   let counts=if history:a.stats else:a.visibleStats()
   let repeats=number(counts.repeatedReads) & tr(" repeated reads"," lượt đọc lặp")

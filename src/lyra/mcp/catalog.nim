@@ -85,7 +85,7 @@ proc descriptors(): Registry =
   register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
-  register(Action.taskContext,"Rank code. inspect adds focused bodies and uses.",
+  register(Action.taskContext,"Where, callers or file:line. inspect adds bodies.",
     {"inspect":{"type":"boolean"},"semantic":{"type":"boolean"},"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
   register(Action.symbolContext,"Definitions and uses. Body if unique.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit,"include_body":{"type":"boolean"}},["symbol_name"])

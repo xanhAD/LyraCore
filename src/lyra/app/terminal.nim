@@ -211,6 +211,23 @@ proc stopTree(p: Process) =
       discard posix.kill(Pid(-p.processID), SIGKILL)
   if p.running: p.kill()
 
+proc isTestSummary*(line:string):bool =
+  ## Accept runner totals, not a per-test progress marker or arbitrary log.
+  let s=strutils.strip(line.toLowerAscii,chars={' ', '\t', '='})
+  if s.len==0: return false
+  if s.startsWith("test result:") or s.startsWith("tests:") or
+     s.startsWith("test suites:") or s.startsWith("tests run:") or
+     s.startsWith("[info] tests run:") or s.startsWith("passed!") or
+     s.startsWith("failed!") or s.startsWith("total tests:") or
+     s.startsWith("ran ") and " test" in s and " in " in s: return true
+  if s.startsWith("ok\t") or (s.startsWith("ok ") and '\t' in s): return true
+  if s.startsWith("tests ") or s.startsWith("test files ") or s.startsWith("suites "):
+    return " passed" in s or " failed" in s or " skipped" in s
+  if s[0] notin Digits: return false
+  for tag in [" passed"," failed"," skipped"," xfailed"," deselected"," error"," pending"," passing"," failing"]:
+    let at=s.find(tag)
+    if at>0 and s[at-1] in Digits: return true
+
 proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
                background = false, checkStep=""): tuple[output:string, code:int] =
   if not e.w.allowRun: fail("Shell disabled. Start the trusted server with --allow-run")
@@ -262,16 +279,22 @@ proc runSmart*(e: Engine, command: string, cwd = ".", timeout = 60,
       result.output=e.filterOutput(log,failed=true,focus=true,maxTokens=LogBudget,lead=header & lead)
     else:
       var tests=0
-      var notes:seq[string]
+      var notes,summaries:seq[string]
       for line in log.splitLines:
         let item=strutils.strip(cleanText(line))
         let lower=item.toLowerAscii
         if lower.startsWith("[ok] "): inc tests
-        if (lower.startsWith("[failed]") or "warning:" in lower or "error:" in lower or
+        if isTestSummary(item):
+          let summary=capped(item,240)
+          if summary notin summaries:
+            if summaries.len>=4: summaries.delete(0)
+            summaries.add summary
+        elif (lower.startsWith("[failed]") or "warning:" in lower or "error:" in lower or
             " tests passed" in lower or " tests failed" in lower or " passed," in lower) and notes.len<5:
           notes.add capped(item,200)
       result.output=header & "exit 0"
       if tests>0: result.output.add " · " & $tests & " [OK]" & (if total>2*cap:" (partial)" else:"")
+      if summaries.len>0: result.output.add "\n" & summaries.join("\n")
       if notes.len>0: result.output.add "\n" & notes.join("\n")
       e.measure(log.len,result.output,logs,log)
     return

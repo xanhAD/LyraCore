@@ -19,22 +19,40 @@ when defined(windows):
   proc OpenEventW(access:uint32,inherit:int32,name:WideCString):pointer
   proc CloseHandle(h:pointer):int32
   {.pop.}
-  proc event(project:string,slot:int):WideCStringObj =
-    newWideCString("Local\\LyraCore-session-" & project[^40..^1] & "-" & $slot)
+  proc event(project:string,slot:int,tag:string):WideCStringObj =
+    newWideCString("Local\\LyraCore-session-" & project[^40..^1] & "-" & $slot & tag)
 
 proc disconnect*(handle:var pointer) =
   when defined(windows):
     if handle!=nil: discard CloseHandle(handle)
   handle=nil
 
-proc announce*(handle:var pointer,project:string,slot:int) =
+proc announce*(handle:var pointer,project:string,slot:int,tag="") =
   handle.disconnect()
   when defined(windows):
-    handle=CreateEventW(nil,1,1,event(project,slot))
+    handle=CreateEventW(nil,1,1,event(project,slot,tag))
 
-proc connected*(project:string,slot:int):bool =
+proc activeEvent(project:string,slot:int,tag:string):bool =
   when defined(windows):
-    let handle=OpenEventW(0x100000,0,event(project,slot))
+    let handle=OpenEventW(0x100000,0,event(project,slot,tag))
     if handle!=nil:
       discard CloseHandle(handle)
       return true
+
+type ServerStatus* = enum
+  stopped, currentServer, otherServer, mixedServers
+
+proc announceServer*(live,versioned:var pointer,project:string,slot:int,version:string) =
+  # Only the process owns the handles. No version files or heartbeat timers.
+  live.announce(project,slot,"-live")
+  versioned.announce(project,slot,"-v" & version)
+
+proc serverStatus*(project:string,slot:int,version:string):ServerStatus =
+  let legacy=activeEvent(project,slot,"")
+  if activeEvent(project,slot,"-v" & version):
+    return (if legacy:mixedServers else:currentServer)
+  if legacy or activeEvent(project,slot,"-live"): return otherServer
+  stopped
+
+proc connected*(project:string,slot:int):bool =
+  activeEvent(project,slot,"-live") or activeEvent(project,slot,"")

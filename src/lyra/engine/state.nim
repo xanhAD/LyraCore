@@ -46,7 +46,7 @@ type
     counts*,bucketBase*,lastSaved*: Counts
     bucket*:int64
     slot*:int
-    liveHandle*:pointer
+    liveHandle*,versionHandle*:pointer
     serving*:bool
     controls*: Controls
     views*: ViewStore

@@ -25,7 +25,7 @@ type
     spans: seq[Span]
   ViewStore* = object
     ranges: Table[string, Coverage]
-    excerpts: Table[string, SecureHash]
+    excerpts: Table[string, tuple[version, body:SecureHash]]
     clock: Deque[string]
     journal: Table[string,Snapshot]
     used: int
@@ -103,7 +103,7 @@ type
     path*:string
     stamp*:FileStamp
     first*,last*,start*,stop*:int
-    excerpt*:bool
+    excerpt*,secondary*:bool
 
 proc overlaps*(store:ViewStore,path:string,version:FileStamp,first,last:int):seq[Span] =
   let current=store.ranges.getOrDefault(path)
@@ -118,13 +118,13 @@ proc delivered*(store:ViewStore,part:Fragment):bool =
 
 proc seenExcerpt*(store:ViewStore,part:Fragment,body:string):bool =
   let key=part.path & ":" & $part.first
-  store.excerpts.hasKey(key) and store.excerpts[key]==secureHash(body)
+  store.excerpts.hasKey(key) and store.excerpts[key]==(part.stamp,secureHash(body))
 
 proc remember*(store:var ViewStore,part:Fragment,body:string) =
   if part.excerpt:
     # A stripped search hit is useful for a second search, never proof that
     # a complete source line (including indentation) has been delivered.
     if store.excerpts.len>=512: store.excerpts.clear()
-    store.excerpts[part.path & ":" & $part.first]=secureHash(body)
+    store.excerpts[part.path & ":" & $part.first]=(part.stamp,secureHash(body))
   else:
     discard store.recordRange(part.path,part.stamp,part.first,part.last)

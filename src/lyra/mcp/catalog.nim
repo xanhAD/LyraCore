@@ -22,6 +22,7 @@ type
     action*: Action
     args*: JsonNode
     calls*:seq[Operation]
+    batched*:bool
   Registry = array[Action,JsonNode]
 
 const CachedTools* = {Action.outlineFile, Action.openDefinition, Action.locateName,
@@ -51,12 +52,14 @@ proc descriptors(): Registry =
                      "openWorldHint":tool == Action.runTask}}
     if tool in CachedTools + {Action.readView,Action.condenseLog} - {Action.projectBrief}:
       result[tool]["inputSchema"]["properties"]["max_tokens"]=num(32,50000,"")
+    if tool in {Action.searchText,Action.traceName}:
+      result[tool]["inputSchema"]["properties"]["remaining"]=flag("Unseen hits only")
     if tool in CachedTools:
       result[tool]["inputSchema"]["properties"]["force_full"] = %*{"type":"boolean"}
-  register(Action.readView,"Read a symbol, query or 1-based lines.",
+  register(Action.readView,"Read code by symbol, query or line.",
     {"file_path":file, "force_full":flag("Bypass cache and paging"),
      "query":str("Literal text or dependency",256), "symbol":symbol,
-     "ranges":str("Disjoint lines, e.g. 3-8,20,41-50",160), "occurrence":idx,"start_line":line,"end_line":line}, ["file_path"])
+     "ranges":str("1-based, e.g. 3-8,20",160), "occurrence":idx,"start_line":line,"end_line":line}, ["file_path"])
   register(Action.outlineFile,"Signatures and line ranges.",
     {"file_path":file}, ["file_path"])
   register(Action.openDefinition,"Read one implementation.",
@@ -68,7 +71,7 @@ proc descriptors(): Registry =
   register(Action.runTask,"Execute a trusted shell command. Requires explicit --allow-run at startup.",
     {"command":str("Shell command",32768),"cwd":root,"timeout":num(1,600,"Seconds, default 60"),
     "background":flag("Detach and discard output")},["command"])
-  register(Action.condenseLog,"Filter a project log locally. Prefer file_path over raw_output.",
+  register(Action.condenseLog,"Filter logs. Prefer file_path.",
     {"file_path":file, "force_full":{"type":"boolean"}, "focus":flag("Keep diagnostics with context"), "raw_output":{"type":"string","maxLength":2097152},
      "output_type":{"type":"string","enum":["auto","generic","pytest","cargo","npm","git","nim"]}},
     [])
@@ -82,12 +85,12 @@ proc descriptors(): Registry =
   register(Action.searchText,"Literal search including comments.",
     {"query":str("Text to find",512),"root_path":root,"max_results":limit,
     "ignore_case":flag("Ignore ASCII case")},["query"])
-  register(Action.taskContext,"Relevant code. Optional local semantic ranking.",
+  register(Action.taskContext,"Rank code for a task.",
     {"semantic":{"type":"boolean"},"query":str("",512),"root_path":root,"max_results":num(1,8,"")},["query"])
-  register(Action.symbolContext,"Find definitions and uses. include_body adds a unique implementation.",
+  register(Action.symbolContext,"Definitions and uses. Body if unique.",
     {"symbol_name":symbol,"root_path":root,"max_results":limit,"include_body":{"type":"boolean"}},["symbol_name"])
 
-  register(Action.batchContext,"2–6 code lookups in order. Shared max_tokens.",
+  register(Action.batchContext,"Ordered lookups, shared budget.",
     {"calls":{"type":"array","minItems":2,"maxItems":6,"items":{"type":"object",
       "properties":{"name":{"type":"string"},"arguments":{"type":"object"}},
       "required":["name","arguments"],"additionalProperties":false}},
@@ -107,7 +110,7 @@ proc wireCatalog(shell:bool):JsonNode =
     if action!=Action.runTask: spec.delete("annotations")
     for key,field in schema["properties"]:
       if key=="calls": continue
-      if key notin ["ranges","force_full","focus","timeout"] and "description" in field:
+      if key notin ["ranges","force_full","focus","timeout","remaining"] and "description" in field:
         field.delete("description")
       if field{"type"}.getStr=="string":
         for k in ["minLength","maxLength"]:
@@ -115,6 +118,8 @@ proc wireCatalog(shell:bool):JsonNode =
       if key in ["start_line","end_line","occurrence"]:
         field.delete("maximum")
         field.delete("minimum")
+      # One common ceiling in initialize. Keep the tighter batch limit inline.
+      if key=="max_tokens" and field{"maximum"}.getInt==50000: field.delete("maximum")
       if key=="focus_files": field["items"]= %*{"type":"string"}
     result.add spec
 
@@ -160,6 +165,8 @@ proc prepare*(name: string, args: JsonNode): Operation =
       else: false
     if not valid: fail("Invalid " & key)
 
+  if args{"remaining"}.getBool and args{"force_full"}.getBool:
+    fail("Choose remaining or force_full")
   if action==Action.projectBrief and args{"changes_only"}.getBool and
       (args{"root_path"}.getStr(".")!="." or "focus_files" in args):
     fail("Changes apply to the whole project")

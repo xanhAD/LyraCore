@@ -681,6 +681,21 @@ suite "Local token counts, project hooks and MCP activity":
       disconnect(y)
       check not connected(project,1)
 
+    test "MCP version status follows live handles, independent of saved activity":
+      let project=engine().project
+      var old,live,marker:pointer
+      check serverStatus(project,2,Version)==stopped
+      announce(old,project,2)
+      check serverStatus(project,2,Version)==otherServer
+      announceServer(live,marker,project,2,Version)
+      check serverStatus(project,2,Version)==mixedServers
+      disconnect(old)
+      check serverStatus(project,2,Version)==currentServer and connected(project,2)
+      check serverStatus(project,2,"0.0.1")==otherServer
+      disconnect(marker)
+      disconnect(live)
+      check serverStatus(project,2,Version)==stopped
+
     test "older preferences have no update consent and recent folders are unique":
       let old=decodePrefs(%*{"last":root})
       check old.folders == @[root] and not old.autoUpdate and not old.light
@@ -837,6 +852,76 @@ suite "Comparable payloads and shared response budgets":
     check d.total.tokenSamples==1
 
 suite "Local ranking, navigation and per-tool accounting":
+  test "recover only unseen lines, also after an edit or a truncated preview":
+    let dir=temp / "unseen"
+    createDir(dir)
+    let path=dir / "app.nim"
+    let raw=toSeq(1..12).mapIt("discard pressMarker(" & $it & ", \"extra row details for a compact search\")").join("\n")
+    writeFile(path,raw)
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let args= %*{"query":"pressMarker","remaining":true}
+    let first=e.invoke("search_text",%*{"query":"pressMarker"}).text
+    check "remaining=true" in first and "pressMarker(4," notin first
+    let more=e.invoke("search_text",args).text
+    check "pressMarker(1," notin more and "pressMarker(4," in more and "pressMarker(12," in more
+    check "No unseen hits" in e.invoke("search_text",args).text
+    check "No unseen hits" in e.invoke("trace_name",%*{"symbol_name":"pressMarker","remaining":true}).text
+    writeFile(path,raw.replace("(1,","(99,"))
+    let updated=e.invoke("search_text",args).text
+    check "pressMarker(99," in updated and "pressMarker(4," in updated
+    let other=newEngine(newWorkspace(dir,false,false,cache))
+    let preview=other.invoke("search_text",%*{"query":"pressMarker","max_tokens":35}).text
+    check tokenCount(preview)<=35
+    check "pressMarker(12," in other.invoke("search_text",args).text
+    expect ValueError: validate("search_text",%*{"query":"x","remaining":true,"force_full":true})
+
+  test "implementations precede tests and docs even when the result window is small":
+    let dir=temp / "tiers"
+    createDir(dir / "tests")
+    createDir(dir / "zsrc" / "deep")
+    writeFile(dir / "README.md","sourceNeedle")
+    writeFile(dir / "tests" / "sample.nim","proc sourceNeedle() = discard\n" & "sourceNeedle()\n".repeat(40))
+    writeFile(dir / "foo_test.go","func sourceNeedle() {}\n")
+    writeFile(dir / "zsrc" / "deep" / "app.nim","proc sourceNeedle() = discard\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let file="zsrc/deep/app.nim"
+    check file in e.search("sourceNeedle",limit=1,references=false)
+    check file in e.search("sourceNeedle",limit=1)
+    check file in e.findSymbol("sourceNeedle",limit=1)
+    check file in e.taskContext("source_needle",".",1)
+    check "tests/sample.nim" in e.taskContext("sourceNeedle tests",".",1)
+    check "tests/sample.nim" in e.search("sourceNeedle","tests",1)
+    let compact=e.invoke("search_text",%*{"query":"sourceNeedle"}).text
+    check file in compact and "tests/sample.nim:" in compact and "tests/sample.nim:1-23" in compact
+    let hidden=e.invoke("search_text",%*{"query":"sourceNeedle","remaining":true}).text
+    check "tests/sample.nim:1" in hidden and file notin hidden
+
+  test "compound task queries avoid unrelated matches unless explicitly requested":
+    let dir=temp / "relevance"
+    createDir(dir)
+    writeFile(dir / "logic.nim","proc collect() = discard\nproc token() = discard\nproc collectStats() = discard\n")
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let q="collect_context token costs"
+    let first=e.invoke("task_context",%*{"query":q}).text
+    check "proc collect()" in first and "proc token()" notin first
+    check "proc token()" in e.invoke("task_context",%*{"query":q,"max_results":3}).text
+    check "proc collectStats" in e.taskContext("collect_stats",".",1)
+
+  test "batch compresses overlapping locations without dropping unseen hits":
+    let dir=temp / "batch-overlap"
+    createDir(dir)
+    writeFile(dir / "app.nim",toSeq(1..18).mapIt("discard routeBatch(" & $it & ", \"a rather long repetitive invocation\")").join("\n"))
+    let a= %*{"name":"search_text","arguments":{"query":"routeBatch"}}
+    let b= %*{"name":"trace_name","arguments":{"symbol_name":"routeBatch"}}
+    let separate=newEngine(newWorkspace(dir,false,false,cache))
+    let cost=tokenCount(separate.invoke("search_text",a["arguments"]).text)+
+      tokenCount(separate.invoke("trace_name",b["arguments"]).text)
+    let e=newEngine(newWorkspace(dir,false,false,cache))
+    let batch=e.invoke("batch_context",%*{"calls":[a,b]}).text
+    check "app.nim:1,2,3 [seen]" in batch and "18" in batch
+    check tokenCount(batch)<cost and e.counts.comparison().output==tokenCount(batch)
+    check "routeBatch(18," in e.invoke("trace_name",%*{"symbol_name":"routeBatch","remaining":true}).text
+
   test "semantic retrieval learns a shared concept without a literal name match":
     let dir=temp / "semantic"
     createDir(dir)
@@ -939,7 +1024,9 @@ suite "Local ranking, navigation and per-tool accounting":
     expect ValueError: validate("read_view",%*{"file_path":""})
     expect ValueError: validate("task_context",%*{"query":"test","semantic":"true"})
     expect ValueError: validate("project_brief",%*{"changes_only":true,"root_path":"nested"})
-    check tokenCount($publicCatalog(false))<1450
+    check tokenCount($publicCatalog(false))<1194
+    expect ValueError: validate("search_text",%*{"query":"x","max_tokens":50001})
+    check publicCatalog(false).getElems[^1]{"inputSchema","properties","max_tokens","maximum"}.getInt==4096
 
   test "dense matches retain locations without falsely marking hidden lines":
     let p=root / "dense.nim"
@@ -947,7 +1034,7 @@ suite "Local ranking, navigation and per-tool accounting":
     let e=engine()
     let args= %*{"query":"exDetails"}
     let first=e.invoke("search_text",args).text
-    check "more lines: 4,5" in first and "force_full" in first
+    check "more lines: 4-12" in first and "force_full" in first
     check "exDetails(12" in e.readSmart(p,12,12)
     args["force_full"]= %true
     check "exDetails(12" in e.invoke("search_text",args).text

@@ -1,7 +1,7 @@
 import ../app/language
 ## Immediate-mode desktop view. Animations use bounded easing. No idle animation loop.
 import std/[math,strutils,os]
-import ../engine/[workspace,state]
+import ../engine/[workspace,state,sessions]
 import ../app/clients
 import native, paint, model
 
@@ -254,7 +254,9 @@ proc clientMark(c:Canvas,i,x,y:int) =
   else: c.icon(apps,x,y,lilac,24)
 
 proc stateLabel(a:App,i:int):string =
-  if a.online[i]: tr("Connected","Đang kết nối")
+  if a.servers[i]==currentServer: "MCP v" & Version
+  elif a.servers[i]==mixedServers: tr("Mixed versions","Nhiều phiên bản")
+  elif a.servers[i]==otherServer: tr("Restart AI app","Mở lại app AI")
   elif a.configured[i] and i==0: tr("Rules added","Đã có hướng dẫn")
   elif a.configured[i]: tr("Configured","Đã cấu hình")
   elif a.data.apps[i].mcpCalls>0 or i==5: tr("Offline","Ngoại tuyến")
@@ -267,10 +269,12 @@ proc overviewPage(a:var App,c:Canvas,w:int) =
     s.tokenSamples==0 and s.inputBytes>0)
   c.box(x,306,w,309,panel,16,edge)
   let paused=a.engine.controls.paused
-  let old=a.stats.lastMcpAt>0 and a.stats.lastVersion!=Version
+  var old=false
+  for status in a.servers:
+    if status in {otherServer,mixedServers}: old=true
   let note=if paused:tr("Paused","Đã tạm dừng")
+           elif old:tr("Restart AI apps for MCP v","Mở lại app AI để dùng MCP v") & Version
            elif a.engine.controls.privateMode:tr("Local recording off","Đã tắt lưu số liệu")
-           elif old:tr("Older server · restart AI app","MCP cũ · mở lại ứng dụng AI")
            else: number(s.mcpCalls) & tr(" total calls"," lượt gọi tổng cộng")
   c.label(tr("MCP clients","Ứng dụng MCP"),x+21,313,w-345,34,17,ink,true)
   c.label(note,x+w-343,313,320,34,13,if old or paused:amber else:sub,true,right)
@@ -289,8 +293,8 @@ proc overviewPage(a:var App,c:Canvas,w:int) =
     c.box(x+22,y,w-44,1,edge)
     c.clientMark(i,x+22,y+8)
     c.label(ClientNames[i],x+58,y,statusX-x-65,39,14,ink,true)
-    let color=if a.online[i]:accent elif a.configured[i]:blue else:soft
-    if a.online[i]: c.dot(statusX+5,y+20,8,mix(panel,accent,0.16))
+    let color=if a.servers[i] in {otherServer,mixedServers}:amber elif a.online[i]:accent elif a.configured[i]:blue else:soft
+    if a.online[i]: c.dot(statusX+5,y+20,8,mix(panel,color,0.16))
     c.dot(statusX+5,y+20,4,color)
     c.label(a.stateLabel(i),statusX+19,y,countX+34-statusX,39,13,color)
     let rec=if a.sinceOpen:a.data.apps[i].since(a.appBase[i]) else:a.data.apps[i]
@@ -474,12 +478,20 @@ proc connectPage(a:var App,c:Canvas,w:int) =
     c.box(bx,y,col,62,a.toned(id,if sel:teal else:panel),13,if sel:accent else:edge)
     c.clientMark(i,bx+15,y+19)
     c.label(ClientNames[i],bx+52,y+6,col-58,26,15,color,true)
-    c.label(a.stateLabel(i),bx+52,y+31,col-58,22,12,if a.online[i]:accent else:sub)
+    c.label(a.stateLabel(i),bx+52,y+31,col-58,22,12,if a.servers[i] in {otherServer,mixedServers}:amber elif a.online[i]:accent else:sub)
   let sel=a.selected
   c.box(x,307,w,356,panel,16,edge)
-  c.label(ClientNames[ord(sel)],x+23,323,w-260,36,21,ink,true)
-  let status=a.stateLabel(ord(sel))
-  c.label(status,x+w-208,323,184,36,14,(if a.online[ord(sel)]:accent else:sub),true,right)
+  c.label(ClientNames[ord(sel)],x+23,323,178,36,21,ink,true)
+  let i=ord(sel)
+  let stale=a.servers[i] in {otherServer,mixedServers}
+  let last=a.data.apps[i].lastVersion
+  let known=last.len in 3..16 and last.allCharsInSet(Digits+{'.'})
+  var status=a.stateLabel(i)
+  if stale:
+    status.add " → v" & Version
+  if known and (stale or not a.online[i]):
+    status.add tr(" · Last v"," · Lần cuối v") & last
+  c.label(status,x+205,323,w-229,36,14,(if stale:amber elif a.online[i]:accent else:sub),true,right)
   let manual=sel==generic
   let path=if sel==codex:tr("Register via the Codex CLI and update AGENTS.md for this project.","Đăng ký với Codex CLI và cập nhật AGENTS.md trong dự án.")
            elif manual:tr("Paste the JSON or launch command into your MCP client.","Dán cấu hình JSON hoặc lệnh khởi chạy vào ứng dụng hỗ trợ MCP.")

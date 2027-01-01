@@ -50,6 +50,7 @@ type
     data*:ReportData
     appBase*:array[6,Counts]
     online*,configured*,hooked*:array[6,bool]
+    servers*:array[6,ServerStatus]
     folders*:array[6,FolderInfo]
     period*,cpu*,ram*,toolPage*:int
     lastTime,lastCpu,checked:uint64
@@ -170,9 +171,10 @@ proc inspect*(a:var App,force=false):bool =
   if a.view==projects and a.checkFolders(): result=true
   if not a.active: return
   for i in 0..5:
-    let live=connected(a.engine.project,i)
-    if a.online[i]!=live:
-      a.online[i]=live
+    let live=serverStatus(a.engine.project,i,Version)
+    if a.servers[i]!=live:
+      a.servers[i]=live
+      a.online[i]=live!=stopped
       result=true
   if force or GetTickCount64()-a.checked>10000:
     let before=a.configured

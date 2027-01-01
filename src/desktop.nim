@@ -4,6 +4,7 @@ when not defined(windows): {.error:"LyraCore Desktop requires Windows".}
 import std/[os, strutils, math, osproc]
 import lyra/desktop/[native,paint,model,layout]
 import lyra/engine/[workspace,state]
+when defined(lyraPreview): import lyra/engine/sessions
 import lyra/app/[clients,updates,hooks]
 
 var app:App
@@ -424,6 +425,7 @@ proc run() =
       if "--sample" in args:
         app.period=1
         app.online[0]=true
+        app.servers[0]=currentServer
         for i in 0..23: app.data.hours[i]=int64((i*739+153) mod 1618)
       if "--tools" in args: app.period=4
       discard app.checkFolders()

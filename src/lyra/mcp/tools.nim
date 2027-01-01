@@ -17,11 +17,34 @@ proc defaultBudget(action:Action):int =
   of Action.condenseLog: LogBudget
   else: ReadBudget
 
-proc groupHits(source:string,hits:seq[Fragment],kept:var seq[Fragment]):string =
+proc budgetFor(op:Operation):int =
+  if "max_tokens" in op.args: return op.args["max_tokens"].getInt
+  if op.args{"remaining"}.getBool: return 800
+  if op.action==Action.symbolContext and op.args{"include_body"}.getBool: return 980
+  if op.action==Action.taskContext:
+    let words=op.args{"query"}.getStr.splitWhitespace.len
+    if words>=5: return 620
+    if words==1 and "max_results" notin op.args: return 360
+  defaultBudget(op.action)
+
+proc rowSuffix(hits:seq[Fragment],first,last:int):string =
+  # The first number is already part of the generated file label.
+  var i=first
+  while i<=last:
+    var j=i
+    while j<last and hits[j+1].first==hits[j].first+1: inc j
+    if i>first: result.add "," & $hits[i].first
+    if j-i>=3: result.add "-" & $hits[j].first
+    else:
+      for k in i+1..j: result.add "," & $hits[k].first
+    i=j+1
+
+proc groupHits(e:Engine,op:Operation,source:string,hits:seq[Fragment],kept:var seq[Fragment]):string =
   # Preserve all file and line locations. Dense runs get a few example
   # lines followed by the remaining locations, never phantom cache hits.
   var pos,cursor:int
   var folded=false
+  let preferCode="max_results" notin op.args and hits.anyIt(not it.secondary)
   while pos<hits.len:
     let current=hits[pos]
     if current.stop>source.len: break
@@ -29,8 +52,31 @@ proc groupHits(source:string,hits:seq[Fragment],kept:var seq[Fragment]):string =
     if current.excerpt:
       while last+1<hits.len and hits[last+1].excerpt and hits[last+1].path==current.path and
           hits[last+1].stop<=source.len: inc last
-    let through=if last-pos>=5:pos+2 else:last
-    for i in pos..through:
+    if preferCode and current.excerpt and current.secondary and last>pos:
+      # Keep every secondary location, without treating any as seen.
+      result.add source[cursor..<current.start].strip(leading=false)
+      result.add hits.rowSuffix(pos,last)
+      cursor=hits[last].stop
+      pos=last+1
+      folded=true
+      continue
+    let through=if last-pos>=5 and "max_results" notin op.args:pos+2 else:last
+    # A batch can refer to earlier rows in this session with one list per file.
+    # Preserve each location and never count hidden rows as delivered.
+    var next=pos
+    if op.batched and current.excerpt:
+      while next<=through:
+        let h=hits[next]
+        if not e.views.delivered(h) and not e.views.seenExcerpt(h,source[h.start..<h.stop]): break
+        inc next
+      if next-pos>=2:
+        let prefix=source[cursor..<current.start]
+        result.add prefix.strip(leading=false)
+        result.add hits.rowSuffix(pos,next-1)
+        result.add " [seen]"
+        cursor=hits[next-1].stop
+      else: next=pos
+    for i in next..through:
       var item=hits[i]
       result.add source[cursor..<item.start]
       let body=source[item.start..<item.stop]
@@ -41,22 +87,22 @@ proc groupHits(source:string,hits:seq[Fragment],kept:var seq[Fragment]):string =
       kept.add item
     if through<last:
       result.add "\n  more lines: "
-      for i in through+1..last:
-        if i>through+1: result.add ','
-        result.add $hits[i].first
+      result.add $hits[through+1].first & hits.rowSuffix(through+1,last)
       cursor=hits[last].stop
       folded=true
     pos=last+1
   result.add source[cursor..^1]
-  if folded: result.add "\n[force_full for all matches]"
+  if folded and not op.batched:
+    result.add (if op.action==Action.symbolContext:"\n[force_full for details]" else:"\n[remaining=true or force_full]")
 
 proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):string =
   # Compare against the answer for this request, not the size of every
   # file scanned. Apply the budget first, so unseen rows never enter history.
   var parts:seq[Fragment]
-  let group=limit>0 and hits.len>=6 and "max_results" notin op.args and
+  let group=limit>0 and not op.args{"remaining"}.getBool and
+    hits.len>=2 and ("max_results" notin op.args or op.batched) and
     op.action in {Action.symbolContext,Action.traceName,Action.searchText}
-  let preview=if group:groupHits(source,hits,parts) else:source
+  let preview=if group:e.groupHits(op,source,hits,parts) else:source
   if not group: parts=hits
   let raw=fitText(preview,limit)
   result=raw
@@ -67,7 +113,7 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
     const cached="[CACHED] unchanged, force_full to restore"
     let cut=if raw!=preview: max(0,raw.rfind("\n[Preview.")) else: raw.len
     var saved=false
-    if limit>0 and repeated and raw.len>cached.len and tokenCount(raw)>tokenCount(cached):
+    if limit>0 and not op.args{"remaining"}.getBool and repeated and raw.len>cached.len and tokenCount(raw)>tokenCount(cached):
       result=cached
       saved=true
     elif limit>0:
@@ -83,7 +129,7 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
         cursor=part.stop
       if cursor>0:
         body.add raw[cursor..^1]
-        body.add "\n[force_full to restore]"
+        if not op.batched: body.add "\n[force_full to restore]"
         if body.fits(limit) and body.len<raw.len and tokenCount(body)<tokenCount(raw):
           result=body
           saved=true
@@ -96,15 +142,22 @@ proc deliver(e:Engine,op:Operation,source:string,hits:seq[Fragment],limit:int):s
 proc execute*(e:Engine,op:Operation):Outcome
 
 proc batch(e:Engine,op:Operation):Outcome =
-  let total=op.args{"max_tokens"}.getInt(1280)
+  let total=op.args{"max_tokens"}.getInt(min(2048,640+op.calls.len*220))
   var available=total
   var cost=0'i64
   var payloadBytes=0
+  # Reserve a minimum for each call, then allocate by expected complexity.
+  # A short result returns all unused tokens to the following calls.
+  let budgets=op.calls.mapIt(min(4096,it.budgetFor))
+  var weight=budgets.foldl(a+b)
   for i,item in op.calls:
     var part=item
+    part.batched=true
     part.args=item.args.copy()
-    let share=max(32,available div (op.calls.len-i)-12)
-    let requested=part.args{"max_tokens"}.getInt(defaultBudget(part.action))
+    let free=max(0,available-44*(op.calls.len-i))
+    let requested=budgets[i]
+    let share=32+(free*requested div weight)
+    weight-=requested
     part.args["max_tokens"]= %min(share,requested)
     let prefix=(if i==0:"" else:"\n") & "[" & $(i+1) & "] "
     var body:string
@@ -144,7 +197,8 @@ proc execute*(e: Engine, op: Operation): Outcome =
   let limit = a{"max_results"}.getInt(25)
   let nth = a{"occurrence"}.getInt
   let force=a{"force_full"}.getBool
-  let cap=if force or not e.w.compact:0 else:a{"max_tokens"}.getInt(defaultBudget(op.action))
+  if a{"remaining"}.getBool and not e.w.compact: fail("remaining requires compact_output")
+  let cap=if force or not e.w.compact:0 else:op.budgetFor
   var parts:seq[Fragment]
   case op.action
   of Action.batchContext: return e.batch(op)
@@ -159,10 +213,11 @@ proc execute*(e: Engine, op: Operation): Outcome =
     result.text = outline(text,e.indexFile(path,text))
   of Action.locateName:
     result.text = e.findSymbol(query,root,a{"exact"}.getBool,a{"max_results"}.getInt(15))
-  of Action.traceName: result.text = e.search(sym,root,limit,parts=addr parts)
-  of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool,addr parts)
+  of Action.traceName: result.text = e.search(sym,root,limit,parts=addr parts,remaining=a{"remaining"}.getBool)
+  of Action.searchText: result.text = e.search(query,root,limit,false,not a{"ignore_case"}.getBool,addr parts,a{"remaining"}.getBool)
   of Action.taskContext:
-    result.text=e.taskContext(query,root,a{"max_results"}.getInt(4),addr parts,a{"semantic"}.getBool(e.controls.semantic))
+    result.text=e.taskContext(query,root,a{"max_results"}.getInt(4),addr parts,a{"semantic"}.getBool(e.controls.semantic),
+      cap>0 and "max_results" notin a)
   of Action.symbolContext:
     result.text = e.traceContext(sym,root,limit,a{"include_body"}.getBool,force,addr parts)
   of Action.listPaths:

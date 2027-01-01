@@ -17,13 +17,27 @@ proc summary(r: Report): string =
   if r.limited: result.add "\n[scan limit reached]"
   if r.skipped > 0: result.add "\n[skipped oversized or unreadable files: " & $r.skipped & "]"
 
+proc fileTier(name:string):int =
+  ## Keep discovery deterministic and prefer implementations before examples or tests.
+  let path=name.toLowerAscii
+  let (_,stem,ext)=path.splitFile
+  if ext notin SourceExt: return 3
+  if stem.startsWith("test_") or stem.endsWith("_test") or stem.endsWith(".test") or
+      stem.endsWith(".spec") or stem.endsWith("_spec"): return 2
+  for part in path.split('/'):
+    if part in ["tests","test","__tests__","spec","specs","fixtures"]: return 2
+    if part in ["docs","examples","samples","demo","benchmarks"]: return 1
+
 iterator scan(e: Engine, root: string, report: var Report, sourceOnly: bool):
     tuple[path, name, ext, text:string] =
   let listing = e.w.listFiles(root, sourceOnly=sourceOnly)
   report.limited = listing.limited
   report.skipped = listing.skipped
+  var tiers:array[4,seq[string]]
   for path in listing.paths:
-    if shielded(path): continue
+    if not shielded(path):
+      tiers[fileTier(path.relativePath(e.w.root).slash)].add path
+  for path in concat(tiers[0],tiers[1],tiers[2],tiers[3]):
     var text: string
     try: text = readText(path, MaxSource)
     except CatchableError:
@@ -71,7 +85,7 @@ proc directoryTree*(e: Engine, root = ".", depth = 4, compact=false): string =
 proc findSymbol*(e: Engine, query: string, root = ".", exact = false, limit = 15): string =
   if query.len notin 1..160: fail("Symbol name must have 1–160 bytes")
   let q = query.toLowerAscii
-  var hits: seq[(int,string)]
+  var hits: seq[(int,int,string)]
   var r: Report
   for (path,name,ext,text) in scan(e, root,r,true):
     for sym in e.indexFile(path,text):
@@ -84,13 +98,13 @@ proc findSymbol*(e: Engine, query: string, root = ".", exact = false, limit = 15
         elif q in s: rank = 3
         elif q.len >= 3 and abs(q.len - s.len) <= 2 and editDistanceAscii(s,q) <= 2: rank = 4
         else: continue
-      hits.add (rank,name & ":" & $sym.first & "  " & sym.signature)
+      hits.add (rank,fileTier(name),name & ":" & $sym.first & "  " & sym.signature)
       if hits.len > limit*4:
         hits.sort()
         hits.setLen(limit)
   hits.sort()
   if hits.len == 0: result = "No definition found for " & query
-  for (rank,line) in hits[0 ..< min(hits.len,limit)]:
+  for (rank,_,line) in hits[0 ..< min(hits.len,limit)]:
     if rank == 4:
       if hits[0][0] < 4: break
       result.add "[similar] "
@@ -98,31 +112,41 @@ proc findSymbol*(e: Engine, query: string, root = ".", exact = false, limit = 15
   result.add r.summary
 
 proc search*(e: Engine, q: string, root = ".", limit = 25,
-             references = true, sensitive = true, parts:ptr seq[Fragment]=nil): string =
+             references = true, sensitive = true, parts:ptr seq[Fragment]=nil, remaining=false): string =
   if q.len == 0: fail("Empty query")
   var r: Report
-  var count = 0
+  var count, omitted: int
   let needle = if sensitive: q else: q.toLowerAscii
   for (path,name,ext,text) in scan(e,root,r,references):
     var firstHit=true
+    let secondary=fileTier(name)>0
     let refs=if references: e.indexSource(path,text).referenceLines(text,ext,q) else: @[]
     if references and refs.len==0: continue
     let lines=text.splitLines
     var stamp:FileStamp
+    var stamped=false
     template emitRow(row:int) =
       inc count
-      let prefix=if firstHit or not e.w.compact: name & ":" else: "  "
-      result.add prefix & $row & "  "
-      let start=result.len
-      result.add capped(lines[row-1].strip,320)
-      if parts!=nil:
-        if firstHit: stamp=fileVersion(text)
-        parts[].add Fragment(path:path,stamp:stamp,first:row,last:row,start:start,stop:result.len,excerpt:true)
-      result.add '\n'
-      firstHit=false
-      if count>=limit:
+      if count>limit:
+        if result.len==0: result="[No unseen hits]\n"
         result.add "[result limit reached]"
         return
+      if not stamped and (parts!=nil or remaining):
+        stamp=fileVersion(text)
+        stamped=true
+      let body=capped(lines[row-1].strip,320)
+      var part=Fragment(path:path,stamp:stamp,first:row,last:row,excerpt:true,secondary:secondary)
+      if remaining and (e.views.delivered(part) or e.views.seenExcerpt(part,body)):
+        inc omitted
+      else:
+        let prefix=if firstHit or not e.w.compact: name & ":" else: "  "
+        result.add prefix & $row & "  "
+        part.start=result.len
+        result.add body
+        part.stop=result.len
+        if parts!=nil: parts[].add part
+        result.add '\n'
+        firstHit=false
     if references:
       for row in refs:
         if row in 1..lines.len: emitRow(row)
@@ -130,6 +154,7 @@ proc search*(e: Engine, q: string, root = ".", limit = 25,
       for i,line in lines:
         if needle in (if sensitive: line else: line.toLowerAscii): emitRow(i+1)
   if count == 0: result = "No matches for " & q
+  elif count==omitted: result="[No unseen hits]"
   result.add r.summary
 
 proc traceContext*(e: Engine, symbol, root: string, limit: int,
@@ -161,6 +186,7 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
     if refs.len==0: continue
     let lines=text.splitLines
     var firstUse=true
+    let secondary=fileTier(name)>0
     let stamp=fileVersion(text)
     for row in refs:
       if row notin 1..lines.len or row in declared: continue
@@ -172,7 +198,7 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
       uses.add label & capped(lines[row-1].strip,300)
       if parts!=nil:
         hits.add Fragment(path:path,stamp:stamp,first:row,last:row,start:offset+label.len,
-          stop:offset+uses[^1].len,excerpt:true)
+          stop:offset+uses[^1].len,excerpt:true,secondary:secondary)
       offset+=uses[^1].len+1
       firstUse=false
   let refs=if uses.len>0: uses.join("\n") else: "(none)"
@@ -204,7 +230,7 @@ proc traceContext*(e: Engine, symbol, root: string, limit: int,
         elif e.w.compact:
           discard e.views.recordRange(candidate.path,stamp,first,last)
         return appendUses(lead)
-      return appendUses(header & "[Body too large. Use read_view on this range or force_full.]\nUses\n")
+      return appendUses(header & "[Body omitted. Use read_view.]\nUses\n")
   result=appendUses("Definitions\n" & (if defs.len>0:defs.join("\n") else:"(none)") &
     "\nUsage candidates\n")
 
@@ -228,6 +254,7 @@ proc rankModules(files: var seq[Module]) =
       if files[dest].pinned: inc files[i].proximity
   files.sort(proc(a,b:Module):int =
     result = cmp((b.pinned,b.proximity,b.incoming),(a.pinned,a.proximity,a.incoming))
+    if result == 0: result = cmp(fileTier(a.name),fileTier(b.name))
     if result == 0: result = cmp(a.name,b.name))
 
 proc snapshotPath(e:Engine):string = e.project / "index" / "structure.json"
@@ -375,7 +402,7 @@ proc repoMap*(e: Engine, root = ".", budget = 1000, focus: seq[string] = @[], co
     result=fit
 
 proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=nil,
-                  semantic=false):string =
+                  semantic=false, adaptive=false):string =
   ## Local lexical ranking. Never execute the task or send a prompt elsewhere.
   type Match=tuple[score:int,label:string,body:string,part:Fragment]
   var terms:seq[string]
@@ -385,6 +412,14 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
       terms.add token
       if terms.len>=12: break
   if terms.len==0: fail("Include a filename, identifier or task keyword")
+  let wantsTests=terms.anyIt(it in ["test","tests","spec","fixture","fixtures","benchmark"])
+  # MCP names and code frequently differ only in casing, separators or a context suffix.
+  var primary,keys:seq[string]
+  for term in terms:
+    let flat=term.replace("_","")
+    keys.add flat
+    if flat.endsWith("context") and flat.len>=10:
+      primary.add flat[0..^8]
   var best:seq[Match]
   var corpus:Corpus
   type Target=tuple[path,name,key:string,first,last:int]
@@ -396,6 +431,7 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
   for (path,name,ext,text) in scan(e,root,report,true):
     let entry=e.indexSource(path,text)
     let filename=name.toLowerAscii
+    let tier=fileTier(name)
     var lines:seq[string]
     var stamp:FileStamp
     for sym in entry.items:
@@ -407,13 +443,26 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
         candidates.add (path,name,entry.key,sym.first,sym.last)
       let ident=sym.name.toLowerAscii
       let signature=sym.signature.toLowerAscii
+      let flat=ident.replace("_","")
       var score=0
-      for term in terms:
-        if ident==term: score+=26
-        elif term in ident: score+=12
+      var matched=0
+      for idx,term in terms:
+        let key=keys[idx]
+        if ident==term or (key.len>1 and flat==key):
+          score+= (if '_' in term: 52 else: 29)
+          inc matched
+        elif term in ident or (key.len>=4 and key in flat):
+          score+=12
+          inc matched
         elif term in signature: score+=5
         if term in filename: inc score
-      if score==0 or (best.len>=limit and score<=best[^1].score): continue
+      if flat in primary: score+=52
+      if score==0: continue
+      if matched>=2: score+=10
+      if tier==2 and wantsTests: score+=9
+      elif tier>0: score=max(1,score-tier*3)
+      if sym.kind in ["var","let","field"] and terms.len>1: score=max(1,score-8)
+      if (best.len>=limit and score<=best[^1].score): continue
       if lines.len==0:
         lines=text.splitLines
         stamp=fileVersion(text)
@@ -432,7 +481,9 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
     var ranked:seq[(int,int)]
     for i,item in candidates:
       let score=scores.getOrDefault((item.path,item.key,item.first))
-      if score>0: ranked.add (-score,i)
+      if score>0:
+        let penalty=if wantsTests:0 else:fileTier(item.name)*2
+        ranked.add (-max(1,score-penalty),i)
     ranked.sort()
     for (neg,i) in ranked:
       if best.len>=limit and -neg<=best[^1].score: break
@@ -461,6 +512,8 @@ proc taskContext*(e:Engine,query,root:string,limit:int,parts:ptr seq[Fragment]=n
       best.sort(order)
       if best.len>limit: best.setLen(limit)
   for item in best:
+    # Avoid unrelated snippets after an unambiguous implementation hit.
+    if adaptive and best[0].score>=(if semantic:52 else:29) and item.score*5<best[0].score*3: break
     result.add item.label & "\n"
     if parts!=nil and item.part.stop>0:
       var part=item.part

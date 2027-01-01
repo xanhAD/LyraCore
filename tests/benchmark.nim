@@ -35,7 +35,7 @@ proc main() =
 
 # Optional: benchmark.exe <old-CLI> <new-CLI> <same LyraCore checkout>
 # Replay identical requests over stdio and isolate all counters from the user.
-proc replay(binary,root:string):int64 =
+proc replay(binary,root:string,scenario="suite"):int64 =
   let tmp=createTempDir("lyra-compare-","")
   defer: removeDir(tmp)
   for key in ["LOCALAPPDATA","XDG_CACHE_HOME","APPDATA"]: putEnv(key,tmp)
@@ -48,23 +48,45 @@ proc replay(binary,root:string):int64 =
     if "error" in reply: fail($reply["error"])
     reply["result"]
   let version=rpc("initialize",%*{"protocolVersion":"2025-11-25","clientInfo":{"name":"benchmark","version":"1"}})
-  echo "v",version["serverInfo"]["version"].getStr,"  tools/list: ",tokenCount($rpc("tools/list",%*{}))
-  for (name,args,marker) in [("task_context",%*{"query":"readSmart"},"readSmart"),
-      ("search_text",%*{"query":"readSmart"},"readSmart"),("project_brief",%*{},"src/lyra"),
-      ("symbol_context",%*{"symbol_name":"readSmart"},"readSmart"),("list_paths",%*{},"src")]:
+  let catalog=rpc("tools/list",%*{})
+  let task= %*{"query":"readSmart"}
+  let symbol= %*{"symbol_name":"readSmart","include_body":true}
+  var requests:seq[(string,JsonNode,string)]
+  case scenario
+  of "batch":
+    if "batch_context" in $catalog:
+      requests= @[("batch_context",%*{"calls":[{"name":"task_context","arguments":task},
+          {"name":"search_text","arguments":task},{"name":"symbol_context","arguments":symbol}]},"[3]")]
+  of "separate":
+    requests= @[("task_context",task,"readSmart"),("search_text",task,"readSmart"),
+      ("symbol_context",symbol,"reader.nim:")]
+  of "recover":
+    let expand=if "remaining" in $catalog: %*{"query":"readSmart","remaining":true}
+               else: %*{"query":"readSmart","force_full":true}
+    requests= @[("search_text",task,"readSmart"),("search_text",expand,"readSmart")]
+  else:
+    echo "v",version["serverInfo"]["version"].getStr,"  tools/list: ",tokenCount($catalog)
+    requests= @[("task_context",task,"readSmart"),("search_text",task,"readSmart"),
+      ("project_brief",%*{},"src/lyra"),("symbol_context",%*{"symbol_name":"readSmart"},"readSmart"),
+      ("list_paths",%*{},"src")]
+  for (name,args,marker) in requests:
     let reply=rpc("tools/call",%*{"name":name,"arguments":args})
     let body=reply["content"][0]["text"].getStr
     if reply["isError"].getBool or marker notin body: fail("Missing expected result for " & name)
     let n=tokenCount(body)
     result+=n
-    echo "  ",name,"  ",n
+    if scenario=="suite": echo "  ",name,"  ",n
   server.inputStream.close()
   if server.waitForExit(5000)!=0: fail("Server did not exit cleanly")
-  echo "  Total response text: ",result
+  if scenario=="suite": echo "  Total response text: ",result
 
 if paramCount()==3:
   let before=replay(paramStr(1),paramStr(3))
   let after=replay(paramStr(2),paramStr(3))
   echo "Response text reduction: ",(100.0-100.0*after.float/before.float).formatFloat(ffDecimal,1),"%"
+  for scenario in ["separate","batch","recover"]:
+    let x=replay(paramStr(1),paramStr(3),scenario)
+    let y=replay(paramStr(2),paramStr(3),scenario)
+    if x>0 and y>0: echo scenario,": ",x," -> ",y
 elif paramCount()==0: main()
 else: quit("Expected old CLI, new CLI and path to the same LyraCore source tree",1)
